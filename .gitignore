@@ -1,0 +1,3 @@
+.appsheet-mcp.json
+*.local.json
+.env

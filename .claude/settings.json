@@ -1,0 +1,12 @@
+{
+  "enabledMcpjsonServers": ["appsheet"],
+  "permissions": {
+    "allow": [
+      "mcp__appsheet__appsheet_find_rows",
+      "mcp__appsheet__appsheet_list_tables",
+      "mcp__appsheet__appsheet_describe_table",
+      "mcp__appsheet__appsheet_list_apps",
+      "mcp__appsheet__appsheet_get_app_info"
+    ]
+  }
+}

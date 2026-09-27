@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "appsheet": {
+      "command": "npx",
+      "args": ["-y", "appsheet-mcp-server@1.0.2"],
+      "env": {
+        "APPSHEET_APP_ID": "${APPSHEET_APP_ID:-}",
+        "APPSHEET_API_KEY": "${APPSHEET_API_KEY:-}",
+        "APPSHEET_REGION": "${APPSHEET_REGION:-global}",
+        "APPSHEET_CONFIG_PATH": "${APPSHEET_CONFIG_PATH:-}"
+      }
+    }
+  }
+}
