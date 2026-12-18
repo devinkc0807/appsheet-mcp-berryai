@@ -11,7 +11,7 @@ Company (franchisee group, col G)  ──<  Entity (legal entity, col F)  ──
         └──────────────<  Contact (POC / escalation, cols N–Q)  >──────────────┘
 ```
 
-- Store key: **Berry Acronym** (col C). `rest_id` = National Store Number (col H), as written.
+- Store key: **Berry Acronym** (col C). `rest_id` = National Store Number (col H) without leading zeros when numeric (`0568` → `568`); `national_store_number` keeps the original.
 - A Store Transfer is two rows with two acronyms → two Store records (old one has status Store Transfer).
 
 ## Matching (stop at first hit)

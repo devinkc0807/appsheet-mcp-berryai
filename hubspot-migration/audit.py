@@ -212,6 +212,19 @@ def is_empty(v):
     return v.strip() in EMPTY
 
 
+def rest_id_of(nsn):
+    """Rest ID = National Store Number without leading zeros when it is a plain number ('0568' -> '568')."""
+    s = nsn.strip()
+    return (s.lstrip("0") or "0") if s.isdigit() else s
+
+
+# Companies the team must confirm before any store is linked to them: normalized name -> reason
+CONFIRM_COMPANIES = {
+    "1788 chicken": "AI lookup: '1788 Chicken LLC' / '1796 Chicken LLC' are the legal entities of a Zaxby's franchisee "
+                    "(Drew Gressett group), not Zaxby's corporate. Confirm this is the right parent company.",
+}
+
+
 def parse_date(v):
     v = v.strip().split(" ")[0]
     for fmt in ("%Y/%m/%d", "%Y-%m-%d", "%m/%d/%Y", "%Y.%m.%d", "%m/%d/%y", "%Y/%m/%d %H:%M:%S"):
@@ -337,6 +350,8 @@ FLAG_DEFS = {
     "COMPANY_CONFLICT": ("REVIEW", "Different matching methods point to different companies (e.g., name vs contact email domain)."),
     "ENTITY_IS_COMPANY": ("REVIEW", "HubSpot already has a Company with this legal entity's name (entity-level company). Decide how it relates to the parent group company."),
     "COMPANY_NAME_BAD": ("REVIEW", "Matched HubSpot company has no name or is named like a domain (e.g. 'zaxmail.com')."),
+    "COMPANY_CONFIRM": ("REVIEW", "Matched company is on the team's to-confirm list (see reason)."),
+    "PARENT_IS_ENTITY_COMPANY": ("REVIEW", "The company proposed as parent group is actually one of the legal entities (an LLC that is also a store's Corporation Name)."),
     "COMPANY_IS_FRANCHISOR": ("REVIEW", "Matched company is the franchisor / brand HQ, not the franchisee group."),
     "PARENT_LABEL_IS_PERSON": ("INFO", "Parent Company Name is an internal label (e.g., 'ZB - Name'), not a legal company name."),
     "CONTACT_EXISTS": ("INFO", "POC / escalation email already exists as a HubSpot contact: it will be linked, not created."),
@@ -657,8 +672,8 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             r.action = f"UPDATE {s['id']}"
             r.flag("EXISTS_IN_HUBSPOT", f"Store {s['id']} created {p.get('hs_createdate', '')[:10]}")
             diffs = []
-            if (p.get("rest_id") or "") != r.g("H"):
-                diffs.append(f"Rest ID HubSpot '{p.get('rest_id')}' vs sheet '{r.g('H')}'")
+            if (p.get("rest_id") or "") != rest_id_of(r.g("H")):
+                diffs.append(f"Rest ID HubSpot '{p.get('rest_id')}' vs will import '{rest_id_of(r.g('H'))}'")
             if norm(p.get("entity_name")) != norm(r.g("F")):
                 diffs.append(f"Entity HubSpot '{p.get('entity_name')}' vs sheet '{r.g('F')}'")
             hs_name = p.get("store_name") or ""
@@ -716,6 +731,7 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             r._entity = None
 
     # ---------------- company match (per row, then group view)
+    all_entities_norm = {norm(x.g("F")) for x in rows if x.g("F")}
     for r in rows:
         r._entity_companies = set(comp_by_norm.get(norm(r.g("F")), set())) if r.g("F") else set()
 
@@ -845,6 +861,12 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         if conflict:
             r.flag("COMPANY_CONFLICT", "other candidates: " + "; ".join(
                 f"{cname(i)} [{i}] via {', '.join(sorted(methods[i]))}" for i in conflict[:4]))
+        conf = CONFIRM_COMPANIES.get(norm(cname(chosen)))
+        if conf:
+            r.flag("COMPANY_CONFIRM", f"'{cname(chosen)}': {conf}", "Team: confirm or pick the right company.")
+        if norm(cname(chosen)) in all_entities_norm and norm(cname(chosen)) != norm(g):
+            r.flag("PARENT_IS_ENTITY_COMPANY", f"proposed parent '{cname(chosen)}' is itself one of the legal entities (col F) in the sheet",
+                   "Pick/create a group-level company for this parent instead.")
         if is_franchisor(chosen) and r.g("E") in ("Zaxby's", "Culver's", "Little Caesars", "Chick-Fil-A", "Wendy's", "McDonald's", "Burger King"):
             r.flag("COMPANY_IS_FRANCHISOR", f"'{cname(chosen)}'")
         ec = [i for i in r._entity_companies if i != chosen]
@@ -918,7 +940,7 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
         ["6. Tab 'Flag Summary': count per flag code, with its meaning."],
         [""],
         ["Matching rules (in order)"],
-        ["Store: Berry Acronym (unique key) -> for HubSpot stores without acronym: same store number + entity -> else create. Rest ID = National Store Number."],
+        ["Store: Berry Acronym (unique key) -> for HubSpot stores without acronym: same store number + entity -> else create. Rest ID = National Store Number without leading zeros ('0568' -> '568'); National Store Number keeps the original value."],
         ["Entity (= Corporation Name): exact normalized name (LLC/Inc./punctuation ignored) -> ≥90% similar = flagged, not merged -> else create."],
         ["Company (= Parent group): existing Entity's company -> exact company name -> company of an existing POC/escalation contact -> company email domain -> loose name -> AI web lookup (suggestion only) -> create new."],
         ["   Email domains of free mail (gmail, yahoo, ...) and franchisors (zaxbys.com, 1788chicken.com, culvers.com, ...) are never used to match a company."],
@@ -987,6 +1009,8 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
             flag = "NOT FOUND"
         elif how.startswith("AI"):
             flag = "CHECK"
+        elif norm(cname(chosen)) in CONFIRM_COMPANIES:
+            flag = "CONFIRM"
         elif not companies.get(chosen, {}).get("name") or re.fullmatch(r"[\w-]+(\.[\w-]+)+", cname(chosen)):
             flag = "BAD COMPANY NAME"
         elif how == "name (loose)" or [i for i in others if norm(cname(i)) != norm(cname(chosen))]:
@@ -1003,7 +1027,7 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
                    " | ".join(x for x in (sug.get("domain"), sug.get("confidence"), sug.get("source")) if x) if sug else "",
                    flag, "", "", ""])
         ws.cell(ws.max_row, 11).fill = {"OK": fills["OK"], "CHECK": fills["REVIEW"], "NOT FOUND": fills["REVIEW"],
-                                        "DUPLICATE IN HUBSPOT": fills["REVIEW"], "BAD COMPANY NAME": fills["REVIEW"]}[flag]
+                                        "DUPLICATE IN HUBSPOT": fills["REVIEW"], "BAD COMPANY NAME": fills["REVIEW"], "CONFIRM": fills["REVIEW"]}[flag]
         for col in (12, 13, 14):
             ws.cell(ws.max_row, col).fill = team_fill
     for i, w in enumerate([34, 16, 9, 50, 34, 14, 30, 50, 40, 40, 20, 22, 30, 30], 1):
@@ -1037,6 +1061,18 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
     for cid, c in companies.items():
         if re.match(r"^TEST\b", c.get("name") or ""):
             ws.append(["Company", cid, c.get("name"), "Test record", "Delete", "", ""])
+    # badly named companies the import would link to
+    bad = collections.defaultdict(list)
+    for g, (chosen, how, votes, methods) in group_result.items():
+        if chosen and (not companies.get(chosen, {}).get("name")
+                       or re.fullmatch(r"[\w-]+(\.[\w-]+)+", cname(chosen))):
+            bad[chosen].append(f"{g} ({len(group_rows[g])} stores)")
+    for cid, gs in bad.items():
+        ws.append(["Company", cid, cname(cid), "Company has no name / is named like a domain; used as parent for: " + "; ".join(gs),
+                   "Rename to the real group name", "", ""])
+    for cid, c in companies.items():
+        if norm(c.get("name")) in CONFIRM_COMPANIES:
+            ws.append(["Company", cid, c.get("name"), CONFIRM_COMPANIES[norm(c.get("name"))], "Confirm with team", "", ""])
     # duplicate companies that the import would touch
     seen = set()
     for g, (chosen, how, votes, methods) in group_result.items():
