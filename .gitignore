@@ -1,3 +1,4 @@
 .appsheet-mcp.json
 *.local.json
 .env
+__pycache__/
