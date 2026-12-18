@@ -1,0 +1,40 @@
+# BerryBoard Config → HubSpot Stores migration
+
+Source: `BerryBoard Config` › `Berry AI Stores Information` (rows 4+).
+Target: HubSpot portal 6913731: custom objects **Stores** (`2-69802933`) and **Entities** (`2-69802926`), plus Companies and Contacts.
+Property mapping: `BB Config-> HubSpot/MUI project` › `HubSpot Property Mapping` (mirrored in `FIELDS` in `audit.py`).
+
+## Data model
+
+```
+Company (franchisee group, col G)  ──<  Entity (legal entity, col F)  ──<  Store (one per Berry Acronym, col C)
+        └──────────────<  Contact (POC / escalation, cols N–Q)  >──────────────┘
+```
+
+- Store key: **Berry Acronym** (col C). `rest_id` = National Store Number (col H), as written.
+- A Store Transfer is two rows with two acronyms → two Store records (old one has status Store Transfer).
+
+## Matching (stop at first hit)
+
+| Object | Order |
+|---|---|
+| Store | Berry Acronym → (HubSpot store without acronym) same store number + entity → create |
+| Entity | exact normalized name (LLC/Inc./punctuation ignored) → ≥90 % similar = flag only → create |
+| Company | existing Entity's company → exact company name → owner contact (name in parent label, e.g. "ZB - Chris Andrews") → company of an existing POC/escalation contact → email domain → loose name → AI web lookup (suggestion; only used when it lands on an existing company, and still flagged) → create |
+| Contact | email → create; then associate to Store and Company |
+
+Free-mail domains and franchisor domains (`zaxbys.com`, `1788chicken.com`, `culvers.com`, …) are never used to match a company.
+When col G is empty or a placeholder (`Zaxby's (ZB)`), companies are matched per entity instead of per group.
+
+## Steps
+
+1. `fetch_hubspot.py` — read-only snapshot of Stores, Entities, Companies, Contacts (by source email), owner contacts.
+2. `audit.py` — writes the review workbook: `Audit` (flag columns left, original data right), `Parent Company Mapping`,
+   `HubSpot Cleanup`, `Flag Summary`. Uploaded as a new Google Sheet for the team.
+3. Team fills `Team Decision`; source fixes go into BerryBoard Config. Re-run 1–2 until BLOCKER = 0.
+4. HubSpot cleanup (test records, duplicate companies), make `store_acronym` unique.
+5. Pilot import (~50 rows), review, then full import in batches of 100 (upsert by acronym, idempotent).
+6. Post-import audit in HubSpot: stores without entity/company, entities with >1 company, new duplicate
+   companies, contacts without company, source row count vs HubSpot count.
+
+Nothing in this folder writes to HubSpot yet.
