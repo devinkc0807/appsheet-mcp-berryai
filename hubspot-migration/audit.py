@@ -221,9 +221,21 @@ def rest_id_of(nsn):
 
 
 # Companies the team must confirm before any store is linked to them: normalized name -> reason
-CONFIRM_COMPANIES = {
-    "1788 chicken": "AI lookup: '1788 Chicken LLC' / '1796 Chicken LLC' are the legal entities of a Zaxby's franchisee "
-                    "(Drew Gressett group), not Zaxby's corporate. Confirm this is the right parent company.",
+CONFIRM_COMPANIES = {}
+
+# Parent group (normalized col G) -> (HubSpot company id, why). Proposed fixes for known mis-matches.
+COMPANY_OVERRIDES = {
+    "credit to ctc alabama": ("22307476763",
+                              "HubSpot company 'Zaxbys' [22307476763] has domain 1788chicken.com and 144 contacts, incl. "
+                              "this group's POCs: it is really the 1788 Chicken / Credit to CTC group, misnamed. "
+                              "Rename it, merge '1788 Chicken' [30660696464] into it."),
+}
+
+# Store acronym -> (state, why): states filled by AI where the sheet has none.
+AI_STATE = {
+    "ZBFM2": ("NC", "address says 'SPRING LAKE, NC' (ZIP '2839' is cut off)"),
+    "ZBCW2": ("FL", "address cell holds only the brand name; Jax Zax LLC is registered at 13972 Beach Blvd, "
+                    "Jacksonville, FL 32224 (naicslist.com) — address can be filled the same way"),
 }
 
 
@@ -271,6 +283,7 @@ def parse_number(v):
 
 def parse_address(addr):
     """Return (state_code, zip, problems) from a free-text US address."""
+    addr = re.sub(r"[\u00a0\u2000-\u200b\u202f\n\r\t]+", " ", addr)
     a = re.sub(r"[,\s]*(United States( of America)?|USA|US|U\.S\.A?\.?)\s*$", "", addr.strip(), flags=re.I)
     problems = []
     m = re.search(r"(\d{5})(?:-\d{4})?\s*\.?\s*$", a)
@@ -337,8 +350,8 @@ FLAG_DEFS = {
     "STATE_NORMALIZED": ("INFO", "State written as a full name; will be converted to the 2-letter code."),
     "STATE_CONFLICT": ("REVIEW", "State column and the state in the address disagree."),
     "STATE_MISSING": ("REVIEW", "US store with no state in the State column or the address."),
-    "ADDRESS_INCOMPLETE": ("REVIEW", "Address is missing a ZIP, a state, or looks invalid."),
-    "ADDRESS_MISSING": ("REVIEW", "Store Address is empty."),
+    "ADDRESS_INCOMPLETE": ("INFO", "Address is missing a ZIP, a state, or looks invalid. Imported as is (team decision)."),
+    "ADDRESS_MISSING": ("INFO", "Store Address is empty."),
     "MAPS_LINK_MISSING": ("INFO", "No Google Maps URL (empty or plain text without a link)."),
     "MAPS_LINK_MISMATCH": ("REVIEW", "Google Maps link points to a different address than Store Address."),
     "MAPS_LINK_OTHER_PLACE": ("REVIEW", "Google Maps link points to a business that is not this brand."),
@@ -370,6 +383,10 @@ FLAG_DEFS = {
     "COMPANY_CONFLICT": ("INFO", "Different matching methods point to different companies (e.g., name vs contact email domain)."),
     "ENTITY_IS_COMPANY": ("INFO", "HubSpot already has a Company with this legal entity's name (entity-level company). Decide how it relates to the parent group company."),
     "COMPANY_NAME_BAD": ("INFO", "Matched HubSpot company has no name or is named like a domain (e.g. 'zaxmail.com')."),
+    "COMPANY_OVERRIDE": ("INFO", "Parent company set by an explicit rule (see Team Review / reason)."),
+    "DUPLICATE_ROW_SKIPPED": ("INFO", "Duplicate of another row (same acronym + branch ID); this row is not imported."),
+    "DUPLICATE_ROW_KEPT": ("INFO", "Duplicate rows merged into this one: kept the latest, blanks filled from the dropped row."),
+    "STATE_AI_FILLED": ("INFO", "State was missing; filled by AI from the address / public records (see reason)."),
     "COMPANY_CONFIRM": ("INFO", "Matched company is on the team's to-confirm list (see reason)."),
     "PARENT_IS_ENTITY_COMPANY": ("INFO", "The company proposed as parent group is actually one of the legal entities (an LLC that is also a store's Corporation Name)."),
     "COMPANY_IS_FRANCHISOR": ("REVIEW", "Matched company is the franchisor / brand HQ, not the franchisee group."),
@@ -414,7 +431,7 @@ class Row:
 
     @property
     def excluded(self):
-        return any(c in self.flags for c in ("TEST_STRIKETHROUGH", "TEST_INTERNAL", "EMPTY_ROW"))
+        return any(c in self.flags for c in ("TEST_STRIKETHROUGH", "TEST_INTERNAL", "EMPTY_ROW", "DUPLICATE_ROW_SKIPPED"))
 
 
 def cell_link(fmt_cell, text):
@@ -442,6 +459,30 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         f = (fmt_rows[i].get("values") if i < len(fmt_rows) else None) or []
         rows.append(Row(FIRST_ROW + i, v[:ncols], f))
     rows = [r for r in rows if any(x.strip() for x in r.v)]
+
+    # De-duplicate rows with the same acronym AND branch ID: keep the row with the latest Sales Order Date
+    # (later in the sheet on a tie), fill its blank cells from the dropped row(s).
+    dup_groups = collections.defaultdict(list)
+    for r in rows:
+        if r.g("C") and r.g("AN"):
+            dup_groups[(r.g("C").upper(), r.g("AN"))].append(r)
+    for grp in dup_groups.values():
+        if len(grp) < 2:
+            continue
+        keep = max(grp, key=lambda x: (parse_date(x.g("T")) or datetime.date.min, x.num))
+        for other in grp:
+            if other is keep:
+                continue
+            diffs = [f"{col_letter(j)} '{other.v[j][:25]}' vs '{keep.v[j][:25]}'" for j in range(ncols)
+                     if j > 0 and other.v[j].strip() and keep.v[j].strip() and other.v[j].strip() != keep.v[j].strip()]
+            filled = [col_letter(j) for j in range(ncols) if other.v[j].strip() and not keep.v[j].strip()]
+            for j in range(ncols):
+                if other.v[j].strip() and not keep.v[j].strip():
+                    keep.v[j] = other.v[j]
+            other.dropped = True
+            other.flag("DUPLICATE_ROW_SKIPPED", f"same acronym + branch ID as row {keep.num}, which is kept (latest sales order)")
+            keep.flag("DUPLICATE_ROW_KEPT", f"row {other.num} dropped; filled from it: {', '.join(filled) or 'nothing'}"
+                      + (f"; it had different values: {'; '.join(diffs[:8])}" if diffs else ""))
 
     props = {p["name"]: p for p in snap["store_properties"]}
     options = {n: [o["value"] for o in p.get("options", [])] for n, p in props.items()}
@@ -487,19 +528,21 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             store_no_acr.append(s)
 
     # ---------------- row-level checks
-    acr_count = collections.Counter(r.g("C").upper() for r in rows if r.g("C"))
+    acr_count = collections.Counter(r.g("C").upper() for r in rows if r.g("C") and not getattr(r, "dropped", False))
     branch_rows = collections.defaultdict(list)
     for r in rows:
-        if r.g("AN"):
+        if r.g("AN") and not getattr(r, "dropped", False):
             branch_rows[r.g("AN")].append(r)
     nsn_rows = collections.defaultdict(list)
     for r in rows:
-        if not is_empty(r.g("H")):
+        if not is_empty(r.g("H")) and not getattr(r, "dropped", False):
             nsn_rows[(r.g("E"), r.g("H").lstrip("0") or "0")].append(r)
     all_acr = {r.g("C").upper() for r in rows}
 
     for r in rows:
         acr = r.g("C")
+        if getattr(r, "dropped", False):
+            continue
         # strikethrough
         struck = []
         for j, c in enumerate(r.fmt):
@@ -523,10 +566,10 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         if not acr:
             r.flag("EMPTY_ROW", "Berry Acronym is empty", "Fill the acronym or delete the row.")
             continue
-        if acr_count[acr.upper()] > 1:
+        if acr_count[acr.upper()] > 1 and not getattr(r, "dropped", False):
             others = [o.num for o in rows if o.g("C").upper() == acr.upper() and o is not r]
             r.flag("DUP_ACRONYM", f"'{acr}' also on row(s) {others}", "Keep one row; delete or re-key the others.")
-        if r.g("AN") and len(branch_rows[r.g("AN")]) > 1:
+        if r.g("AN") and len(branch_rows[r.g("AN")]) > 1 and not getattr(r, "dropped", False):
             others = [o.num for o in branch_rows[r.g("AN")] if o is not r]
             r.flag("DUP_BRANCH_ID", f"Branch ID {r.g('AN')} also on row(s) {others}")
         nsn = r.g("H")
@@ -581,6 +624,9 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                 r.flag("STATE_CONFLICT", f"State column {st_norm} vs address {st_addr}")
             elif not st_norm and st_addr:
                 r.flag("STATE_FROM_ADDRESS", f"-> {st_addr}")
+            elif not st_norm and not st_addr and acr.upper() in AI_STATE:
+                st, why = AI_STATE[acr.upper()]
+                r.flag("STATE_AI_FILLED", f"-> {st}: {why}")
             elif not st_norm and not st_addr:
                 r.flag("STATE_MISSING", "", "Fill State.")
         # maps link
@@ -814,7 +860,12 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
     def gkey(r):
         if is_placeholder_parent(r.g("G")):
             return f"{r.g('G') or '(empty)'} :: {r.g('F') or 'store ' + r.g('C')}"
-        return r.g("G")
+        return norm(r.g("G"))
+
+    label_votes = collections.defaultdict(collections.Counter)
+    for r in rows:
+        label_votes[gkey(r)][r.g("G") if not is_placeholder_parent(r.g("G")) else gkey(r)] += 1
+    group_label = {k: v.most_common(1)[0][0] for k, v in label_votes.items()}
 
     group_rows = collections.defaultdict(list)
     for r in rows:
@@ -840,7 +891,7 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                 chosen, how = ids[0], m
                 break
         if not chosen:
-            sug = ai.get(g) or {}
+            sug = ai.get(group_label[g]) or {}
             hit = set()
             dom = (sug.get("domain") or "").lower().removeprefix("www.")
             if dom and dom not in FRANCHISOR_DOMAINS:
@@ -853,6 +904,11 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                 for i in hit:
                     votes[i] += 1
                     methods[i].add(how)
+        if g in COMPANY_OVERRIDES:
+            cid, why = COMPANY_OVERRIDES[g]
+            chosen, how = cid, "override (see Team Review)"
+            votes[cid] += 1
+            methods[cid].add(how)
         group_result[g] = (chosen, how, votes, methods)
 
     for r in rows:
@@ -869,8 +925,8 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         if re.match(PREFIX, g.lower()) or re.match(r"^[A-Z][a-z]+ [A-Z][a-z]+ Group$", g):
             r.flag("PARENT_LABEL_IS_PERSON", f"'{g}'")
         if not chosen:
-            sug = ai.get(gkey(r))
-            new_name = r.g("F") if is_placeholder_parent(g) and r.g("F") else (g or r.g("F") or r.g("C"))
+            sug = ai.get(group_label[gkey(r)])
+            new_name = r.g("F") if is_placeholder_parent(g) and r.g("F") else (group_label[gkey(r)] or r.g("F") or r.g("C"))
             r.company_match = f"CREATE '{new_name}'" + (
                 f" | AI suggests: {sug.get('suggestion')} ({sug.get('domain') or 'no domain'}, {sug.get('confidence')})"
                 if sug and sug.get("suggestion") else " | AI: nothing found")
@@ -882,7 +938,7 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         if how == "name (loose)":
             r.flag("COMPANY_LOOSE_MATCH", f"'{g}' ~ '{cname(chosen)}'")
         if how.startswith("AI"):
-            s = ai.get(gkey(r)) or {}
+            s = ai.get(group_label[gkey(r)]) or {}
             r.flag("COMPANY_AI_MATCH", f"AI: '{s.get('suggestion')}' ({s.get('domain')}, {s.get('confidence')}) = HubSpot '{cname(chosen)}'",
                    "Confirm the AI match on 'Parent Company Mapping'.")
         same_name = [i for i in comp_by_norm.get(norm(cname(chosen)), set()) if i != chosen]
@@ -894,13 +950,15 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         if conflict:
             r.flag("COMPANY_CONFLICT", "other candidates: " + "; ".join(
                 f"{cname(i)} [{i}] via {', '.join(sorted(methods[i]))}" for i in conflict[:4]))
+        if how.startswith("override"):
+            r.flag("COMPANY_OVERRIDE", COMPANY_OVERRIDES[gkey(r)][1])
         conf = CONFIRM_COMPANIES.get(norm(cname(chosen)))
         if conf:
             r.flag("COMPANY_CONFIRM", f"'{cname(chosen)}': {conf}", "Team: confirm or pick the right company.")
         if norm(cname(chosen)) in all_entities_norm and norm(cname(chosen)) != norm(g):
             r.flag("PARENT_IS_ENTITY_COMPANY", f"proposed parent '{cname(chosen)}' is itself one of the legal entities (col F) in the sheet",
                    "Pick/create a group-level company for this parent instead.")
-        if is_franchisor(chosen) and r.g("E") in ("Zaxby's", "Culver's", "Little Caesars", "Chick-Fil-A", "Wendy's", "McDonald's", "Burger King"):
+        if is_franchisor(chosen) and not how.startswith("override") and r.g("E") in ("Zaxby's", "Culver's", "Little Caesars", "Chick-Fil-A", "Wendy's", "McDonald's", "Burger King"):
             r.flag("COMPANY_IS_FRANCHISOR", f"'{cname(chosen)}'")
         ec = [i for i in r._entity_companies if i != chosen]
         if ec:
@@ -939,11 +997,14 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             if sheet_name and hs_name and difflib.SequenceMatcher(None, sheet_name, hs_name).ratio() < 0.6:
                 r.flag("CONTACT_NAME_DIFF", f"{em[0]}: sheet '{r.g(name_letter)}' vs HubSpot '{p.get('firstname')} {p.get('lastname')}'")
 
+    global group_label_g
+    group_label_g = group_label
     write_xlsx(rows, out_path, group_rows, group_result, cname, companies, stores, used_store_ids, entities, ai)
 
 
 # ---------------------------------------------------------------- output
 def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, stores, used_store_ids, entities, ai):
+    group_label = group_label_g
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -1038,7 +1099,7 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
     for g, grs in sorted(group_rows.items(), key=lambda x: -len(x[1])):
         chosen, how, votes, methods = group_result[g]
         others = [i for i in votes if i != chosen]
-        sug = ai.get(g) or {}
+        sug = ai.get(group_label[g]) or {}
         if not chosen:
             flag = "NOT FOUND"
         elif how.startswith("AI"):
@@ -1053,7 +1114,7 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
             flag = "DUPLICATE IN HUBSPOT"
         else:
             flag = "OK"
-        ws.append([g or "(empty)", ", ".join(sorted({r.g("E") for r in grs})), len(grs),
+        ws.append([group_label[g] or "(empty)", ", ".join(sorted({r.g("E") for r in grs})), len(grs),
                    "; ".join(sorted({r.g("F") for r in grs}))[:500],
                    cname(chosen) if chosen else "— create new —", chosen or "", how,
                    "; ".join(f"{cname(i)} [{i}] ({', '.join(sorted(methods[i]))})" for i in others[:5]),
@@ -1100,10 +1161,16 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
     for g, (chosen, how, votes, methods) in group_result.items():
         if chosen and (not companies.get(chosen, {}).get("name")
                        or re.fullmatch(r"[\w-]+(\.[\w-]+)+", cname(chosen))):
-            bad[chosen].append(f"{g} ({len(group_rows[g])} stores)")
+            bad[chosen].append(f"{group_label[g]} ({len(group_rows[g])} stores)")
     for cid, gs in bad.items():
         ws.append(["Company", cid, cname(cid), "Company has no name / is named like a domain; used as parent for: " + "; ".join(gs),
                    "Rename to the real group name", "", ""])
+    for g, (cid, why) in COMPANY_OVERRIDES.items():
+        ws.append(["Company", cid, cname(cid), why, "Rename + merge before import", "", ""])
+    for cid, c in companies.items():
+        if norm(c.get("name")) in ("zaxbys", "culvers") and cid not in {v[0] for v in COMPANY_OVERRIDES.values()}:
+            ws.append(["Company", cid, c.get("name"), f"Named like the brand (domain {c.get('domain')}, {c.get('num_associated_contacts')} contacts): "
+                       "may be a franchisee group under the brand name (like 1788 Chicken)", "Check", "", ""])
     for cid, c in companies.items():
         if norm(c.get("name")) in CONFIRM_COMPANIES:
             ws.append(["Company", cid, c.get("name"), CONFIRM_COMPANIES[norm(c.get("name"))], "Confirm with team", "", ""])
@@ -1111,7 +1178,7 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
     seen = set()
     for g, (chosen, how, votes, methods) in group_result.items():
         for cid in ([chosen] if chosen else []) + list(votes):
-            same = companies_named(cname(cid), companies)
+            same = [i for i in companies_named(cname(cid), companies) if i not in {v[0] for v in COMPANY_OVERRIDES.values()}]
             key = tuple(sorted(same))
             if len(same) > 1 and key not in seen:
                 seen.add(key)
@@ -1128,17 +1195,21 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
     def n_with(*codes):
         return sum(1 for r in rows if any(c in r.flags for c in codes))
     zb_rows = [r for r in rows if r.action != "SKIP" and norm(r.g("F")) == "zaxbys zb" and norm(r.g("G")) == "zaxbys zb"]
-    conf_rows = [r for r in rows if "COMPANY_CONFIRM" in r.flags]
+    conf_rows = [r for r in rows if "COMPANY_OVERRIDE" in r.flags]
     new_groups = sum(1 for g, v in group_result.items() if not v[0])
     ws.append(["TEAM REVIEW — only what needs a human. Everything else is handled automatically (see INFO in the Audit tab)."])
+    ws.append(["Decided (Devin, 18 Dec): test/strikethrough rows are not imported; incomplete addresses are imported as is; "
+               "duplicate rows (same acronym + branch ID) are merged automatically; missing states filled by AI."])
     ws.append([f"{len(act)} rows need a look ({sum(r.level == 'BLOCKER' for r in rows)} BLOCKER, {sum(r.level == 'REVIEW' for r in rows)} REVIEW) + {5} group decisions below."])
     ws.append([])
     ws.append(["A. Group decisions (one answer each)", "", "Default if no answer", "Team Decision"])
     decisions = [
-        ("D1", f"{len(zb_rows)} Zaxby's stores have Corporation Name AND Parent Company = \"Zaxby's (ZB)\". Follow the sheet: one Entity + one Company \"Zaxby's (ZB)\"?",
-         "Follow the sheet"),
-        ("D2", f"{len(conf_rows)} stores (parent \"Credit to CTC Alabama\") would link to HubSpot company \"1788 Chicken\". AI says 1788 Chicken LLC is a Zaxby's franchisee (Drew Gressett group), not Zaxby's corporate. Correct?",
-         "Link to 1788 Chicken"),
+        ("D1", f"{len(zb_rows)} Zaxby's stores have Corporation Name AND Parent Company = \"Zaxby's (ZB)\": one Entity + one Company \"Zaxby's (ZB)\".",
+         "DECIDED (Devin, 18 Dec): yes"),
+        ("D2", f"{len(conf_rows)} stores (parent \"Credit to CTC Alabama\", entities 1788/1796 Chicken LLC + Credit to CTC * LLC). "
+               "HubSpot company 'Zaxbys' [22307476763] (domain 1788chicken.com, 144 contacts incl. this group's POCs) is really this group. "
+               "Proposal: rename it to the group name, merge '1788 Chicken' [30660696464] into it, link these stores to it. What name should the company have?",
+         "Rename + merge, link stores to it"),
         ("D3", f"{n_with('ENTITY_IS_COMPANY', 'PARENT_IS_ENTITY_COMPANY')} stores: HubSpot already has a Company per LLC (e.g. NC Chicks LLC … NC Chicks V LLC). Merge those into one group company later?",
          "Import now; LLC-level companies listed in 'HubSpot Cleanup' for a later merge"),
         ("D4", "Companies with no name or a domain as name (e.g. 'missmgmtinc.com') are used as parent. Rename them (list in 'HubSpot Cleanup')?",
