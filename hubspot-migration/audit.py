@@ -182,7 +182,8 @@ PLACEHOLDER_PARENTS = {"", "zaxby's (zb)", "zaxbys (zb)", "zaxby's", "culver's",
 
 
 def is_placeholder_parent(g):
-    return g.strip().lower().replace("’", "'") in PLACEHOLDER_PARENTS
+    g = g.strip().lower().replace("’", "'")
+    return g in PLACEHOLDER_PARENTS or bool(re.fullmatch(r"[\d\s_\-]+", g))
 
 
 def person_from_label(g):
@@ -228,7 +229,7 @@ COMPANY_OVERRIDES = {
     "credit to ctc alabama": ("22307476763",
                               "HubSpot company 'Zaxbys' [22307476763] has domain 1788chicken.com and 144 contacts, incl. "
                               "this group's POCs: it is really the 1788 Chicken / Credit to CTC group, misnamed. "
-                              "Rename it, merge '1788 Chicken' [30660696464] into it."),
+                              "Rename it to '1788 Chicken' and merge '1788 Chicken' [30660696464] into it."),
 }
 
 # Store acronym -> (state, why): states filled by AI where the sheet has none.
@@ -249,6 +250,21 @@ def auto_date(v):
     m = re.fullmatch(r"(2[0-9])/(\d{1,2})/(\d{1,2})", s)
     if m and 1 <= int(m.group(2)) <= 12 and 1 <= int(m.group(3)) <= 31:
         return f"20{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    m = re.fullmatch(r"(20\d\d)/(\d{2})(\d{2})", s)  # 2024/1025 -> 2024-10-25
+    if m and 1 <= int(m.group(2)) <= 12 and 1 <= int(m.group(3)) <= 31:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    m = re.fullmatch(r"(20\d\d)/(\d)(\d)(\d)", s)  # 2025/711 -> 2025-07-11 only when one reading is valid
+    if m:
+        a = (int(m.group(2)), int(m.group(3) + m.group(4)))
+        b = (int(m.group(2) + m.group(3)), int(m.group(4)))
+        ok = [x for x in (a, b) if 1 <= x[0] <= 12 and 1 <= x[1] <= 31]
+        if len(ok) == 1:
+            return f"{m.group(1)}-{ok[0][0]:02d}-{ok[0][1]:02d}"
+    m = re.fullmatch(r"0?2?(\d\d)?(0\d|1\d|2[0-7])/(\d{1,2})/(\d{1,2})", s)  # 0225/2/18 -> 2025-02-18
+    if m and s[:4] not in [str(y) for y in range(2019, 2028)] and 1 <= int(m.group(3)) <= 12 and 1 <= int(m.group(4)) <= 31:
+        yy = int(m.group(2))
+        if 19 <= yy <= 27:
+            return f"20{yy}-{int(m.group(3)):02d}-{int(m.group(4)):02d}"
     if re.fullmatch(r"4[3-7]\d{3}", s):
         return str(datetime.date(1899, 12, 30) + datetime.timedelta(days=int(s)))
     return None
@@ -330,72 +346,75 @@ def maps_target(url):
 
 
 # ---------------------------------------------------------------- flags
-LEVEL_ORDER = {"BLOCKER": 3, "REVIEW": 2, "INFO": 1, "OK": 0}
+LEVEL_ORDER = {"SKIP": 4, "TEAM": 3, "INFO": 1, "OK": 0}
+# SKIP = not imported (test / duplicate / empty). TEAM = only a human can supply the value. INFO = handled automatically.
 FLAG_DEFS = {
     # code: (level, meaning)
-    "TEST_STRIKETHROUGH": ("BLOCKER", "Row is struck through in the source sheet: test / removed store. Do not import."),
-    "STRUCK_VALUE": ("REVIEW", "One cell (or part of it) is struck through: confirm whether that value should be deleted."),
-    "TEST_INTERNAL": ("BLOCKER", "Internal / demo row (PREVIEW*, HQ*, Berry Preview brand or Berry AI entity). Do not import as a customer store."),
-    "EMPTY_ROW": ("BLOCKER", "No Berry Acronym (the unique key). Cannot import."),
-    "DUP_ACRONYM": ("BLOCKER", "Berry Acronym appears on more than one row. The key must be unique: keep one row."),
-    "DUP_BRANCH_ID": ("REVIEW", "Same BerryBoard Branch ID on another row (likely a copy-pasted row)."),
-    "REST_ID_MISSING": ("BLOCKER", "National Store Number (= Rest ID, required in HubSpot) is empty, '-' or N/A."),
-    "SAME_STORE_NUMBER": ("REVIEW", "Same Brand + National Store Number on another row, and it is not an old/new Store Transfer pair."),
+    "TEST_STRIKETHROUGH": ("SKIP", "Row is struck through in the source sheet: test / removed store. Do not import."),
+    "STRUCK_VALUE": ("INFO", "One cell is struck through: that value is not imported (left empty)."),
+    "TEST_INTERNAL": ("SKIP", "Internal / demo row (PREVIEW*, HQ*, Berry Preview brand or Berry AI entity). Do not import as a customer store."),
+    "EMPTY_ROW": ("SKIP", "No Berry Acronym (the unique key). Cannot import."),
+    "DUP_ACRONYM": ("TEAM", "Berry Acronym is on more than one row and the rows could not be merged automatically. Say which row is right."),
+    "DUP_BRANCH_ID": ("INFO", "Same BerryBoard Branch ID on another row with a different acronym. Both are imported (one per acronym)."),
+    "REST_ID_MISSING": ("TEAM", "National Store Number (= Rest ID, required in HubSpot) is empty, '-' or N/A. Fill it in BerryBoard Config."),
+    "SAME_STORE_NUMBER": ("INFO", "Same Brand + store number as another row. Both are imported, one Store per acronym (same as BerryBoard)."),
     "STORE_TRANSFER_PAIR": ("INFO", "Same Brand + National Store Number as another row; one of them is a Store Transfer. Expected: imported as 2 Store records (one per acronym)."),
-    "STORE_NAME_SUSPECT": ("REVIEW", "Store Name looks wrong (a number, equal to the store number, or a brand name). Possibly swapped with National Store Number."),
-    "STORE_NUMBER_SUSPECT": ("REVIEW", "National Store Number has no digits: possibly swapped with Store Name."),
-    "BRAND_INVALID": ("BLOCKER", "Brand is not one of the HubSpot Brand options."),
-    "COUNTRY_INVALID": ("REVIEW", "Region cannot be mapped to a HubSpot Country (US/TW/MX)."),
+    "STORE_NAME_SUSPECT": ("INFO", "Store Name looked wrong (a number or empty); replaced by the city when it could be found, see reason."),
+    "STORE_NUMBER_SUSPECT": ("TEAM", "National Store Number has no digits (e.g. a city name). Fill the real store number in BerryBoard Config."),
+    "BRAND_INVALID": ("TEAM", "Brand is not one of the HubSpot Brand options."),
+    "COUNTRY_INVALID": ("INFO", "Region is empty or unknown; set to US when the address has a US state, else left empty."),
     "STATE_FROM_ADDRESS": ("INFO", "State column is empty; state will be taken from the address."),
     "STATE_NORMALIZED": ("INFO", "State written as a full name; will be converted to the 2-letter code."),
-    "STATE_CONFLICT": ("REVIEW", "State column and the state in the address disagree."),
-    "STATE_MISSING": ("REVIEW", "US store with no state in the State column or the address."),
+    "STATE_CONFLICT": ("INFO", "State column and the state in the address disagree: the address state is used."),
+    "STATE_MISSING": ("INFO", "US store with no state anywhere: State left empty."),
     "ADDRESS_INCOMPLETE": ("INFO", "Address is missing a ZIP, a state, or looks invalid. Imported as is (team decision)."),
     "ADDRESS_MISSING": ("INFO", "Store Address is empty."),
     "MAPS_LINK_MISSING": ("INFO", "No Google Maps URL (empty or plain text without a link)."),
-    "MAPS_LINK_MISMATCH": ("REVIEW", "Google Maps link points to a different address than Store Address."),
-    "MAPS_LINK_OTHER_PLACE": ("REVIEW", "Google Maps link points to a business that is not this brand."),
-    "EMAIL_INVALID": ("REVIEW", "Contact email cell does not contain a valid email."),
-    "MULTI_EMAIL": ("REVIEW", "Several emails in one cell: only the first becomes the contact email; confirm which one."),
+    "MAPS_LINK_MISMATCH": ("INFO", "Google Maps link and Store Address differ (ZIP / number). Both imported as is; the address is the source."),
+    "MAPS_LINK_OTHER_PLACE": ("INFO", "Google Maps link points to another business: the link is not imported."),
+    "EMAIL_INVALID": ("INFO", "Contact email cell has no valid email (e.g. 'TBD'): no contact created for it."),
+    "MULTI_EMAIL": ("INFO", "Several emails in one cell: the first one becomes the contact."),
     "POC_MISSING": ("INFO", "No POC email: no primary contact will be created or linked."),
-    "VALUE_INVALID": ("REVIEW", "A value cannot be stored in its HubSpot field type (date, number, yes/no, dropdown or URL). See reason."),
+    "VALUE_INVALID": ("INFO", "A value does not fit its HubSpot field (date, number, yes/no, dropdown or URL): left empty on import."),
     "VALUE_AUTOFIX": ("INFO", "Value converted automatically on import (date format, typo, vendor/timezone alias). See reason."),
     "VALUE_DROPPED": ("INFO", "A status word or unsupported value in a typed field (e.g. 'Self' / 'Pending' in a date column) is left empty on import."),
     "VALUE_TYPO": ("INFO", "A value has a likely typo; suggested fix given."),
-    "DATE_OUT_OF_RANGE": ("REVIEW", "Date is outside 2019-2027: likely a typo."),
-    "STATUS_MISSING": ("REVIEW", "Location Status (License Status - DT Timer) is empty."),
-    "CHURN_DATE_BUT_ACTIVE": ("REVIEW", "Status is Active but a DT churn/shutdown date is filled."),
+    "DATE_OUT_OF_RANGE": ("INFO", "Date outside 2019-2027 and not fixable: left empty."),
+    "STATUS_MISSING": ("INFO", "Location Status is empty: imported empty."),
+    "CHURN_DATE_BUT_ACTIVE": ("INFO", "Status is Active but a DT churn/shutdown cell is filled: status imported as is."),
     "TRANSFER_NO_NEW_ACRONYM": ("INFO", "Status is Store Transfer but 'New Store Berry Acronym' is empty."),
-    "TRANSFER_TARGET_UNKNOWN": ("REVIEW", "'New Store Berry Acronym' does not exist in the sheet."),
+    "TRANSFER_TARGET_UNKNOWN": ("INFO", "'New Store Berry Acronym' does not exist in the sheet: imported as is."),
     "EXISTS_IN_HUBSPOT": ("INFO", "This store already exists in HubSpot: it will be UPDATED, not created."),
-    "EXISTS_DIFFERENT": ("REVIEW", "Store exists in HubSpot but key values differ (see reason). Decide which one is right."),
+    "EXISTS_DIFFERENT": ("INFO", "Store exists in HubSpot with different values: the sheet value overwrites HubSpot."),
     "POSSIBLE_EXISTING": ("INFO", "A HubSpot store without an acronym has the same store number and entity: probably the same store. Will be updated (and given the acronym) unless rejected."),
-    "ENTITY_MISSING": ("REVIEW", "Corporation Name (entity) is empty: the store cannot be linked to an Entity."),
-    "ENTITY_FUZZY": ("REVIEW", "Entity name is very close to an existing HubSpot Entity but not identical. Same entity?"),
+    "ENTITY_MISSING": ("INFO", "Corporation Name (entity) is empty and could not be derived: store imported without an Entity."),
+    "ENTITY_FUZZY": ("INFO", "Entity name is very close to an existing HubSpot Entity: a new Entity is created; pair listed in 'HubSpot Cleanup' to check."),
     "ENTITY_PARENT_SPLIT": ("INFO", "The same entity name appears under different Parent Company names in the sheet."),
     "ENTITY_COMPANY_CONFLICT": ("INFO", "Existing HubSpot Entity is linked to a different company than the one matched for this row."),
     "PARENT_PLACEHOLDER": ("INFO", "Parent Company Name is empty or a placeholder like \"Zaxby's (ZB)\": the real franchisee group is unknown. Matched per entity instead."),
     "COMPANY_AI_MATCH": ("INFO", "No direct match; an AI web lookup found the group's name/domain and it matches an existing HubSpot company. Confirm."),
     "COMPANY_NOT_FOUND": ("INFO", "No existing HubSpot company for the parent group: a new company is created with the Parent Company Name (col G), or the entity name when col G is empty."),
-    "ZAXBYS_PATTERN_BREAK": ("REVIEW", "Zaxby's row where only one of Corporation Name / Parent Company Name is \"Zaxby's (ZB)\" (the usual pattern is both or neither)."),
+    "ZAXBYS_PATTERN_BREAK": ("INFO", "Zaxby's row where only one of Corporation Name / Parent Company is \"Zaxby's (ZB)\": handled automatically (see reason)."),
     "COMPANY_LOOSE_MATCH": ("INFO", "Company matched only on a loose name (prefix / 'Group' etc. removed). Confirm."),
     "COMPANY_AMBIGUOUS": ("INFO", "More than one existing HubSpot company fits (duplicates in HubSpot). Pick one; the others should be merged."),
     "COMPANY_CONFLICT": ("INFO", "Different matching methods point to different companies (e.g., name vs contact email domain)."),
     "ENTITY_IS_COMPANY": ("INFO", "HubSpot already has a Company with this legal entity's name (entity-level company). Decide how it relates to the parent group company."),
     "COMPANY_NAME_BAD": ("INFO", "Matched HubSpot company has no name or is named like a domain (e.g. 'zaxmail.com')."),
     "COMPANY_OVERRIDE": ("INFO", "Parent company set by an explicit rule (see Team Review / reason)."),
-    "DUPLICATE_ROW_SKIPPED": ("INFO", "Duplicate of another row (same acronym + branch ID); this row is not imported."),
+    "DUPLICATE_ROW_SKIPPED": ("SKIP", "Duplicate of another row (same acronym + branch ID); this row is not imported."),
     "DUPLICATE_ROW_KEPT": ("INFO", "Duplicate rows merged into this one: kept the latest, blanks filled from the dropped row."),
     "STATE_AI_FILLED": ("INFO", "State was missing; filled by AI from the address / public records (see reason)."),
     "COMPANY_CONFIRM": ("INFO", "Matched company is on the team's to-confirm list (see reason)."),
     "PARENT_IS_ENTITY_COMPANY": ("INFO", "The company proposed as parent group is actually one of the legal entities (an LLC that is also a store's Corporation Name)."),
-    "COMPANY_IS_FRANCHISOR": ("REVIEW", "Matched company is the franchisor / brand HQ, not the franchisee group."),
+    "COMPANY_IS_FRANCHISOR": ("INFO", "Parent Company Name is the franchisor itself (corporate store): linked to the franchisor company."),
     "PARENT_LABEL_IS_PERSON": ("INFO", "Parent Company Name is an internal label (e.g., 'ZB - Name'), not a legal company name."),
     "CONTACT_EXISTS": ("INFO", "POC / escalation email already exists as a HubSpot contact: it will be linked, not created."),
     "CONTACT_NEW": ("INFO", "POC / escalation email not in HubSpot: a new contact will be created."),
     "CONTACT_OTHER_COMPANY": ("INFO", "Existing contact is linked to a different company than this store's company."),
     "CONTACT_NAME_DIFF": ("INFO", "Existing contact's name in HubSpot differs from the name in the sheet."),
-    "CONTACT_NAME_IN_EMAIL_CELL": ("REVIEW", "Name/email columns look swapped or mixed."),
+    "CONTACT_NAME_IN_EMAIL_CELL": ("INFO", "Name cell contains an email: the email column is used."),
+    "ENTITY_AUTOFILLED": ("INFO", "Corporation Name was empty: filled from other rows with the same POC email, or \"Zaxby's (ZB)\" for Zaxby's corporate rows."),
+    "COMPANY_FRANCHISOR_SKIPPED": ("INFO", "A brand-named HubSpot company (e.g. 'Culvers') matched: not used, the group gets its own company."),
 }
 
 
@@ -464,8 +483,8 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
     # (later in the sheet on a tie), fill its blank cells from the dropped row(s).
     dup_groups = collections.defaultdict(list)
     for r in rows:
-        if r.g("C") and r.g("AN"):
-            dup_groups[(r.g("C").upper(), r.g("AN"))].append(r)
+        if r.g("C"):
+            dup_groups[r.g("C").upper()].append(r)
     for grp in dup_groups.values():
         if len(grp) < 2:
             continue
@@ -480,9 +499,31 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                 if other.v[j].strip() and not keep.v[j].strip():
                     keep.v[j] = other.v[j]
             other.dropped = True
-            other.flag("DUPLICATE_ROW_SKIPPED", f"same acronym + branch ID as row {keep.num}, which is kept (latest sales order)")
+            other.flag("DUPLICATE_ROW_SKIPPED", f"same acronym as row {keep.num}, which is kept (latest sales order)")
             keep.flag("DUPLICATE_ROW_KEPT", f"row {other.num} dropped; filled from it: {', '.join(filled) or 'nothing'}"
                       + (f"; it had different values: {'; '.join(diffs[:8])}" if diffs else ""))
+
+    # Empty Corporation Name: Zaxby's corporate rows -> "Zaxby's (ZB)"; else the one entity used by other rows
+    # with the same POC email.
+    ent_by_email = collections.defaultdict(set)
+    for r in rows:
+        if r.g("F") and not getattr(r, "dropped", False):
+            for em in emails_in(r.g("O")):
+                ent_by_email[em].add(r.g("F"))
+    fi = col_idx("F")
+    for r in rows:
+        if r.g("F") or getattr(r, "dropped", False) or not r.g("C"):
+            continue
+        if r.g("E") == "Zaxby's" and norm(r.g("G")) == "zaxbys zb":
+            r.v[fi] = "Zaxby's (ZB)"
+            r.flag("ENTITY_AUTOFILLED", "-> Zaxby's (ZB) (parent is Zaxby's (ZB))")
+            continue
+        ents = set()
+        for em in emails_in(r.g("O")):
+            ents |= ent_by_email.get(em, set())
+        if len(ents) == 1:
+            r.v[fi] = ents.pop()
+            r.flag("ENTITY_AUTOFILLED", f"-> {r.v[fi]} (same POC email as other rows)")
 
     props = {p["name"]: p for p in snap["store_properties"]}
     options = {n: [o["value"] for o in p.get("options", [])] for n, p in props.items()}
@@ -556,8 +597,7 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                    "Exclude from import (test/removed).")
         else:
             for j, kind in struck:
-                r.flag("STRUCK_VALUE", f"{col_letter(j)} ({HEADERS[j]}) is {'partly ' if kind == 'part' else ''}struck through: '{r.v[j][:60]}'",
-                       f"Delete struck value in {col_letter(j)}?")
+                r.flag("STRUCK_VALUE", f"{col_letter(j)} ({HEADERS[j]}) is {'partly ' if kind == 'part' else ''}struck through: '{r.v[j][:60]}' -> not imported")
         blob = " ".join([acr, r.g("E"), r.g("F"), r.g("G")]).lower()
         if (re.match(r"^(preview|hq)", acr.lower()) or r.g("E") == "Berry Preview"
                 or norm(r.g("F")) in ("berry ai", "berryai") or "test" in acr.lower()):
@@ -584,24 +624,28 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                 if "Store Transfer" in statuses:
                     r.flag("STORE_TRANSFER_PAIR", f"same store number as {txt}")
                 else:
-                    r.flag("SAME_STORE_NUMBER", f"same {r.g('E')} store number '{nsn}' as {txt}",
-                           "Check whether this is a duplicate row or a wrong store number.")
+                    r.flag("SAME_STORE_NUMBER", f"same {r.g('E')} store number '{nsn}' as {txt}")
             if not re.search(r"\d", nsn):
-                r.flag("STORE_NUMBER_SUSPECT", f"National Store Number '{nsn}' has no digits")
+                r.flag("STORE_NUMBER_SUSPECT", f"National Store Number '{nsn}' has no digits", "Fill the real store number.")
         name = r.g("I")
         nsn_tail = re.sub(r"^.*_", "", nsn)
-        if name and (re.fullmatch(r"[\d_\-]+", name) or name == nsn or name == nsn_tail):
-            r.flag("STORE_NAME_SUSPECT", f"Store Name '{name}' (store number '{nsn}')",
-                   "Set Store Name to the location/city name.")
-        if not name:
-            r.flag("STORE_NAME_SUSPECT", "Store Name is empty", "Fill Store Name.")
+        city = nsn.split("_")[0].title() if "_" in nsn and re.fullmatch(r"[A-Za-z .'-]+", nsn.split("_")[0]) else ""
+        if (name and re.fullmatch(r"[\d_\-]+", name)) or not name:
+            if city:
+                r.v[col_idx("I")] = city
+                r.flag("STORE_NAME_SUSPECT", f"Store Name '{name}' -> '{city}' (from store number '{nsn}')")
+            else:
+                r.flag("STORE_NAME_SUSPECT", f"Store Name '{name}': imported as is")
         # brand / country
         if r.g("E") not in options.get("brand", []):
             r.flag("BRAND_INVALID", f"Brand '{r.g('E')}' not in HubSpot options")
         region = r.g("B")
         country = FIELDS["B"][2].get(region)
-        if not country:
-            r.flag("COUNTRY_INVALID", f"Region '{region}'", "Set Region to USA / TW / Mexico.")
+        if not country and parse_address(r.g("K"))[0]:
+            country = "US"
+            r.flag("VALUE_AUTOFIX", f"Region '{region}' -> US (address has a US state)")
+        elif not country:
+            r.flag("COUNTRY_INVALID", f"Region '{region}'")
         # address & state
         addr, st_col = r.g("K"), r.g("S")
         st_addr, zip5, probs = (None, None, [])
@@ -646,12 +690,11 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                 if zip_link and zip5 and zip_link[-1] != zip5:
                     bad.append("ZIP")
                 if bad:
-                    r.flag("MAPS_LINK_MISMATCH", f"link '{target}' vs address '{addr}' ({', '.join(bad)} differ)",
-                           "Fix the Google Maps link or the address.")
+                    r.flag("MAPS_LINK_MISMATCH", f"link '{target}' vs address '{addr}' ({', '.join(bad)} differ)")
             elif kind == "place":
                 kws = BRAND_KEYWORDS.get(r.g("E"), [])
                 if kws and not any(k in target.lower() for k in kws):
-                    r.flag("MAPS_LINK_OTHER_PLACE", f"link points to '{target}'", "Fix the Google Maps link.")
+                    r.flag("MAPS_LINK_OTHER_PLACE", f"link points to '{target}'")
         # emails
         for letter, label in (("O", "POC"), ("Q", "Escalation")):
             raw = r.g(letter)
@@ -683,7 +726,11 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                 elif not d:
                     r.flag("VALUE_INVALID", f"{label}: '{raw[:50]}' is not a date")
                 elif not (2019 <= d.year <= 2027):
-                    r.flag("DATE_OUT_OF_RANGE", f"{label}: {raw}")
+                    fixed = auto_date(raw)
+                    if fixed:
+                        r.flag("VALUE_AUTOFIX", f"{label}: '{raw}' -> {fixed}")
+                    else:
+                        r.flag("DATE_OUT_OF_RANGE", f"{label}: {raw} (left empty)")
             elif typ == "bool":
                 if parse_bool(raw) is None:
                     if raw.upper() in ("FASLE", "FLASE", "FALES"):
@@ -754,8 +801,7 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             if hs_name and r.g("I") and r.g("I").lower() not in hs_name.lower():
                 diffs.append(f"Store Name HubSpot '{hs_name}' vs sheet '{r.g('I')}'")
             if diffs:
-                r.flag("EXISTS_DIFFERENT", "; ".join(diffs),
-                       "Decide: overwrite HubSpot with the sheet value, or fix the sheet.")
+                r.flag("EXISTS_DIFFERENT", "; ".join(diffs) + " -> sheet value wins")
             continue
         cand = []
         for s in store_no_acr:
@@ -858,6 +904,8 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         return cands
 
     def gkey(r):
+        if r.g("E") == "Zaxby's" and is_placeholder_parent(r.g("G")) and norm(r.g("F")) in ("zaxbys zb", "zaxbys restaurants"):
+            return "Zaxby's (ZB) :: Zaxby's (ZB)"
         if is_placeholder_parent(r.g("G")):
             return f"{r.g('G') or '(empty)'} :: {r.g('F') or 'store ' + r.g('C')}"
         return norm(r.g("G"))
@@ -873,6 +921,7 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             group_rows[gkey(r)].append(r)
 
     group_result = {}
+    group_franchisor_skipped = {}
     for g, grs in group_rows.items():
         votes = collections.Counter()
         methods = collections.defaultdict(set)
@@ -904,12 +953,47 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                 for i in hit:
                     votes[i] += 1
                     methods[i].add(how)
+        if chosen and is_franchisor(chosen) and not set(norm(group_label[g]).split()) <= BRAND_WORDS:
+            group_franchisor_skipped[g] = chosen
+            chosen, how = None, ""
         if g in COMPANY_OVERRIDES:
             cid, why = COMPANY_OVERRIDES[g]
             chosen, how = cid, "override (see Team Review)"
             votes[cid] += 1
             methods[cid].add(how)
         group_result[g] = (chosen, how, votes, methods)
+
+    def new_company_name(r):
+        g = r.g("G")
+        if gkey(r) == "Zaxby's (ZB) :: Zaxby's (ZB)":
+            return "Zaxby's (ZB)"
+        if is_placeholder_parent(g):
+            return r.g("F") or r.g("C")
+        pn = person_from_label(g)
+        if re.match(PREFIX, g.lower()) and pn:
+            return f"{pn[0]} {pn[1]} Group"
+        return group_label[gkey(r)] or r.g("F") or r.g("C")
+
+    # A group not found in HubSpot whose entity sits under another parent that was found -> use that company.
+    ent_company = collections.defaultdict(set)
+    for g, grs in group_rows.items():
+        if group_result[g][0]:
+            for r in grs:
+                if r.g("F"):
+                    ent_company[norm(r.g("F"))].add(group_result[g][0])
+    for g, grs in group_rows.items():
+        chosen, how, votes, methods = group_result[g]
+        if chosen:
+            continue
+        found = set()
+        for r in grs:
+            found |= ent_company.get(norm(r.g("F")), set())
+        if len(found) == 1:
+            cid = found.pop()
+            how = "same entity under another parent name"
+            votes[cid] += 1
+            methods[cid].add(how)
+            group_result[g] = (cid, how, votes, methods)
 
     for r in rows:
         if r.action == "SKIP":
@@ -919,14 +1003,18 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         if is_placeholder_parent(g):
             r.flag("PARENT_PLACEHOLDER", f"Parent Company Name is '{g}'")
         zb = lambda s: norm(s) in ("zaxbys zb",)
-        if r.g("E") == "Zaxby's" and zb(r.g("F")) != zb(g):
-            r.flag("ZAXBYS_PATTERN_BREAK", f"Corporation Name '{r.g('F')}' / Parent Company Name '{g}'",
-                   "Fill both with the real entity/group, or both with \"Zaxby's (ZB)\".")
+        if r.g("E") == "Zaxby's" and zb(r.g("F")) != zb(g) and "ENTITY_AUTOFILLED" not in r.flags:
+            how_zb = ("Zaxby's corporate store: Entity 'Zaxbys Company Restaurants' under Company \"Zaxby's (ZB)\""
+                      if norm(r.g("F")) == "zaxbys restaurants" else
+                      f"Entity '{r.g('F')}' gets its own Company" if r.g("F") else "")
+            r.flag("ZAXBYS_PATTERN_BREAK", f"Corporation Name '{r.g('F')}' / Parent Company Name '{g}' -> {how_zb}")
         if re.match(PREFIX, g.lower()) or re.match(r"^[A-Z][a-z]+ [A-Z][a-z]+ Group$", g):
             r.flag("PARENT_LABEL_IS_PERSON", f"'{g}'")
+        if gkey(r) in group_franchisor_skipped:
+            r.flag("COMPANY_FRANCHISOR_SKIPPED", f"'{cname(group_franchisor_skipped[gkey(r)])}' [{group_franchisor_skipped[gkey(r)]}]")
         if not chosen:
             sug = ai.get(group_label[gkey(r)])
-            new_name = r.g("F") if is_placeholder_parent(g) and r.g("F") else (group_label[gkey(r)] or r.g("F") or r.g("C"))
+            new_name = new_company_name(r)
             r.company_match = f"CREATE '{new_name}'" + (
                 f" | AI suggests: {sug.get('suggestion')} ({sug.get('domain') or 'no domain'}, {sug.get('confidence')})"
                 if sug and sug.get("suggestion") else " | AI: nothing found")
@@ -940,7 +1028,7 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         if how.startswith("AI"):
             s = ai.get(group_label[gkey(r)]) or {}
             r.flag("COMPANY_AI_MATCH", f"AI: '{s.get('suggestion')}' ({s.get('domain')}, {s.get('confidence')}) = HubSpot '{cname(chosen)}'",
-                   "Confirm the AI match on 'Parent Company Mapping'.")
+                   )
         same_name = [i for i in comp_by_norm.get(norm(cname(chosen)), set()) if i != chosen]
         if same_name:
             r.flag("COMPANY_AMBIGUOUS", f"'{cname(chosen)}' exists {len(same_name) + 1}x in HubSpot: "
@@ -954,19 +1042,19 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             r.flag("COMPANY_OVERRIDE", COMPANY_OVERRIDES[gkey(r)][1])
         conf = CONFIRM_COMPANIES.get(norm(cname(chosen)))
         if conf:
-            r.flag("COMPANY_CONFIRM", f"'{cname(chosen)}': {conf}", "Team: confirm or pick the right company.")
+            r.flag("COMPANY_CONFIRM", f"'{cname(chosen)}': {conf}")
         if norm(cname(chosen)) in all_entities_norm and norm(cname(chosen)) != norm(g):
             r.flag("PARENT_IS_ENTITY_COMPANY", f"proposed parent '{cname(chosen)}' is itself one of the legal entities (col F) in the sheet",
-                   "Pick/create a group-level company for this parent instead.")
+)
         if is_franchisor(chosen) and not how.startswith("override") and r.g("E") in ("Zaxby's", "Culver's", "Little Caesars", "Chick-Fil-A", "Wendy's", "McDonald's", "Burger King"):
             r.flag("COMPANY_IS_FRANCHISOR", f"'{cname(chosen)}'")
         ec = [i for i in r._entity_companies if i != chosen]
         if ec:
             r.flag("ENTITY_IS_COMPANY", "HubSpot Company " + ", ".join(f"'{cname(i)}' [{i}]" for i in ec)
                    + f" has this entity's name; in the new model '{r.g('F')}' is an Entity under '{cname(chosen)}'",
-                   "Decide: keep that Company (link the Entity to it) or merge it into the parent company.")
+)
         if not companies.get(chosen, {}).get("name") or re.fullmatch(r"[\w-]+(\.[\w-]+)+", cname(chosen)):
-            r.flag("COMPANY_NAME_BAD", f"matched company is named '{cname(chosen)}'", "Rename the HubSpot company to its legal/group name.")
+            r.flag("COMPANY_NAME_BAD", f"matched company is named '{cname(chosen)}' -> renamed to '{group_label[gkey(r)]}' in cleanup")
         e = getattr(r, "_entity", None)
         if e:
             eids = {str(a["id"]) for a in e.get("associations", {}).get("companies", {}).get("results", [])}
@@ -1010,7 +1098,7 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
     from openpyxl.utils import get_column_letter
     from openpyxl.worksheet.datavalidation import DataValidation
 
-    fills = {"BLOCKER": PatternFill("solid", fgColor="F4C7C3"), "REVIEW": PatternFill("solid", fgColor="FCE8B2"),
+    fills = {"SKIP": PatternFill("solid", fgColor="D9D9D9"), "TEAM": PatternFill("solid", fgColor="FCE8B2"),
              "INFO": PatternFill("solid", fgColor="D9EAF7"), "OK": PatternFill("solid", fgColor="D9EAD3")}
     head_fill = PatternFill("solid", fgColor="434343")
     head_font = Font(bold=True, color="FFFFFF")
@@ -1026,13 +1114,11 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
         [f"Generated {datetime.date.today()} from BerryBoard Config (read-only). Nothing has been imported."],
         [""],
         ["How to use"],
-        ["0. Start with tab 'Team Review': 5 group decisions + the short list of rows that need a human."],
-        ["1. Tab 'Audit': one row per source row. Flag columns are on the left, the original data on the right."],
-        ["2. Flag Level: BLOCKER = cannot import as-is; REVIEW = team must decide; INFO = handled automatically (auto-fix, auto-match or create new), no action needed; OK = nothing found."],
-        ["3. Fill 'Team Decision' (dropdown) and 'Team Notes' for BLOCKER and REVIEW rows. Fix source data in BerryBoard Config when the decision is 'Fix in source sheet'."],
-        ["4. Tab 'Parent Company Mapping': one line per Parent Company Name. Decide here which HubSpot company each group links to (once, not per store)."],
-        ["5. Tab 'HubSpot Cleanup': records already in HubSpot that should be deleted/merged before the import."],
-        ["6. Tab 'Flag Summary': count per flag code, with its meaning."],
+        ["0. Tab 'Team Review' is the only to-do: rows where we need a value only the team knows (e.g. the store number)."],
+        ["1. Tab 'Audit': one row per source row. Flag columns on the left, the original data on the right."],
+        ["2. Flag Level: TEAM = needs a value from the team; SKIP = not imported (test, internal, duplicate, empty); INFO = handled automatically (see Reason); OK = nothing found."],
+        ["3. Tabs 'Parent Company Mapping' and 'HubSpot Cleanup' show what the import will link to and what we fix in HubSpot first. For reference only."],
+        ["4. Tab 'Flag Summary': count per flag code, with what is done automatically."],
         [""],
         ["Matching rules (in order)"],
         ["Store: Berry Acronym (unique key) -> for HubSpot stores without acronym: same store number + entity -> else create. Rest ID = National Store Number without leading zeros ('0568' -> '568'); National Store Number keeps the original value."],
@@ -1043,12 +1129,12 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
         [""],
         ["Totals"],
         [f"Rows: {len(rows)}"],
-    ] + [[f"{k}: {counts.get(k, 0)}"] for k in ("BLOCKER", "REVIEW", "INFO", "OK")] + [
+    ] + [[f"{k}: {counts.get(k, 0)}"] for k in ("TEAM", "SKIP", "INFO", "OK")] + [
         [f"Planned actions: CREATE {sum(r.action == 'CREATE' for r in rows)}, UPDATE {sum(r.action.startswith('UPDATE') for r in rows)}, SKIP {sum(r.action == 'SKIP' for r in rows)}"],
     ]
     for l in lines:
         ws.append(l)
-    for i in (1, 4, 13, 20):
+    for i in (1, 4, 12, 19):
         ws.cell(i, 1).font = Font(bold=True, size=13 if i == 1 else 11)
     ws.column_dimensions["A"].width = 160
 
@@ -1064,11 +1150,11 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
     for r in rows:
         reasons = []
         for code, rs in r.flags.items():
-            if FLAG_DEFS[code][0] in ("BLOCKER", "REVIEW"):
+            if FLAG_DEFS[code][0] in ("SKIP", "TEAM"):
                 reasons.append(f"[{code}] " + (" | ".join(rs) if rs else FLAG_DEFS[code][1]))
         info = [c for c in r.flags if FLAG_DEFS[c][0] == "INFO"]
         codes = sorted(r.flags, key=lambda c: -LEVEL_ORDER[FLAG_DEFS[c][0]])
-        vals = [r.num, r.level, ", ".join(codes), "\n".join(reasons) or ("INFO only: " + ", ".join(info) if info else ""),
+        vals = [r.num, r.level, ", ".join(codes), "\n".join(reasons) or "\n".join(f"[{c}] " + " | ".join(r.flags[c]) for c in info if r.flags[c])[:1500],
                 "\n".join(dict.fromkeys(r.fixes)), r.action, r.store_match, r.entity_match, r.company_match,
                 r.poc_match, r.esc_match, "", ""]
         ws.append(vals + [safe(x) for x in r.v])
@@ -1082,7 +1168,7 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
         ws.column_dimensions[get_column_letter(i)].width = 16
     ws.freeze_panes = "D2"
     ws.auto_filter.ref = f"A1:{get_column_letter(ws.max_column)}{ws.max_row}"
-    dv = DataValidation(type="list", formula1='"Approve as-is,Apply suggested fix,Fix in source sheet,Exclude (test/invalid),Discuss"', allow_blank=True)
+    dv = DataValidation(type="list", formula1='"Fixed in source sheet,Do not import,Discuss"', allow_blank=True)
     ws.add_data_validation(dv)
     dv.add(f"L2:L{ws.max_row}")
     for row in ws.iter_rows(min_row=2, max_col=11):
@@ -1121,8 +1207,7 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
                    (sug.get("suggestion", "") + (f" — {sug['note']}" if sug.get("note") else "")) if sug else "",
                    " | ".join(x for x in (sug.get("domain"), sug.get("confidence"), sug.get("source")) if x) if sug else "",
                    flag, "", "", ""])
-        ws.cell(ws.max_row, 11).fill = {"OK": fills["OK"], "CHECK": fills["REVIEW"], "NOT FOUND": fills["REVIEW"],
-                                        "DUPLICATE IN HUBSPOT": fills["REVIEW"], "BAD COMPANY NAME": fills["REVIEW"], "CONFIRM": fills["REVIEW"]}[flag]
+        ws.cell(ws.max_row, 11).fill = fills["OK"] if flag == "OK" else fills["INFO"]
         for col in (12, 13, 14):
             ws.cell(ws.max_row, col).fill = team_fill
     for i, w in enumerate([34, 16, 9, 50, 34, 14, 30, 50, 40, 40, 20, 22, 30, 30], 1):
@@ -1185,56 +1270,75 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
                 ws.append(["Company", ", ".join(key), cname(cid),
                            f"{len(same)} companies with the same name; domains: " + ", ".join(str(companies[i].get('domain')) for i in key),
                            "Merge before import", "", ""])
+    llc = collections.defaultdict(set)
+    for r in rows:
+        if r.action != "SKIP" and r.company_id:
+            for i in getattr(r, "_entity_companies", set()):
+                if i != r.company_id:
+                    llc[i].add(r.company_id)
+    for cid, parents in llc.items():
+        ws.append(["Company", cid, cname(cid), "Named like a legal entity (LLC), which becomes an Entity in the new model; "
+                   "parent group company: " + ", ".join(f"{cname(x)} [{x}]" for x in parents),
+                   "Merge into the parent group company", "", ""])
+    for r in rows:
+        if "ENTITY_FUZZY" in r.flags:
+            ws.append(["Entity", "", r.g("F"), f"Row {r.g('C')}: " + "; ".join(r.flags["ENTITY_FUZZY"]),
+                       "Check: same entity? (import creates a new one)", "", ""])
     for i, w in enumerate([10, 30, 40, 80, 20, 20, 30], 1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
-    # Team Review: the short list
+    # Team Review: only what we cannot decide ourselves
     ws = wb.create_sheet("Team Review", 1)
-    act = [r for r in rows if r.level in ("BLOCKER", "REVIEW")]
+    team = [r for r in rows if r.level == "TEAM"]
     fc = collections.Counter(c for r in rows for c in r.flags)
-    def n_with(*codes):
-        return sum(1 for r in rows if any(c in r.flags for c in codes))
-    zb_rows = [r for r in rows if r.action != "SKIP" and norm(r.g("F")) == "zaxbys zb" and norm(r.g("G")) == "zaxbys zb"]
+    n = lambda *codes: sum(1 for r in rows if any(c in r.flags for c in codes))
     conf_rows = [r for r in rows if "COMPANY_OVERRIDE" in r.flags]
     new_groups = sum(1 for g, v in group_result.items() if not v[0])
-    ws.append(["TEAM REVIEW — only what needs a human. Everything else is handled automatically (see INFO in the Audit tab)."])
-    ws.append(["Decided (Devin, 18 Dec): test/strikethrough rows are not imported; incomplete addresses are imported as is; "
-               "duplicate rows (same acronym + branch ID) are merged automatically; missing states filled by AI."])
-    ws.append([f"{len(act)} rows need a look ({sum(r.level == 'BLOCKER' for r in rows)} BLOCKER, {sum(r.level == 'REVIEW' for r in rows)} REVIEW) + {5} group decisions below."])
+    ws.append([f"TEAM REVIEW: {len(team)} stores need a value only you know. Fill it in BerryBoard Config "
+               "(or in 'Answer' below). Everything else is handled automatically (list at the bottom)."])
     ws.append([])
-    ws.append(["A. Group decisions (one answer each)", "", "Default if no answer", "Team Decision"])
-    decisions = [
-        ("D1", f"{len(zb_rows)} Zaxby's stores have Corporation Name AND Parent Company = \"Zaxby's (ZB)\": one Entity + one Company \"Zaxby's (ZB)\".",
-         "DECIDED (Devin, 18 Dec): yes"),
-        ("D2", f"{len(conf_rows)} stores (parent \"Credit to CTC Alabama\", entities 1788/1796 Chicken LLC + Credit to CTC * LLC). "
-               "HubSpot company 'Zaxbys' [22307476763] (domain 1788chicken.com, 144 contacts incl. this group's POCs) is really this group. "
-               "Proposal: rename it to the group name, merge '1788 Chicken' [30660696464] into it, link these stores to it. What name should the company have?",
-         "Rename + merge, link stores to it"),
-        ("D3", f"{n_with('ENTITY_IS_COMPANY', 'PARENT_IS_ENTITY_COMPANY')} stores: HubSpot already has a Company per LLC (e.g. NC Chicks LLC … NC Chicks V LLC). Merge those into one group company later?",
-         "Import now; LLC-level companies listed in 'HubSpot Cleanup' for a later merge"),
-        ("D4", "Companies with no name or a domain as name (e.g. 'missmgmtinc.com') are used as parent. Rename them (list in 'HubSpot Cleanup')?",
-         "Rename before import"),
-        ("D5", f"{new_groups} parent groups are not in HubSpot and will be created as new companies (name = Parent Company Name, or the entity when empty). List: 'Parent Company Mapping', flag NOT FOUND.",
-         "Create"),
-    ]
-    for d in decisions:
-        ws.append([f"{d[0]}. {d[1]}", "", d[2], ""])
-        ws.cell(ws.max_row, 4).fill = team_fill
-    ws.append([])
-    ws.append(["B. Row issues (fix in BerryBoard Config, or answer in the Audit tab 'Team Decision')", "Level", "# Rows", "What to do", "Rows (sheet row: acronym)"])
+    ws.append(["Sheet Row", "Berry Acronym", "Brand", "Store Name", "Store Address", "Corporation Name", "What we need", "Answer"])
     hdr = ws.max_row
-    for code, (lvl, meaning) in sorted(FLAG_DEFS.items(), key=lambda x: (-LEVEL_ORDER[x[1][0]], -fc[x[0]])):
-        if lvl not in ("BLOCKER", "REVIEW") or not fc.get(code):
-            continue
-        rl = [f"{r.num}: {r.g('C') or '—'}" for r in rows if code in r.flags]
-        ws.append([code, lvl, len(rl), meaning, ", ".join(rl)[:4000]])
-        ws.cell(ws.max_row, 2).fill = fills[lvl]
-    for c in ws[4] + ws[hdr]:
-        c.font = Font(bold=True)
-    ws.cell(1, 1).font = Font(bold=True, size=13)
-    for i, w in enumerate([70, 10, 22, 70, 90], 1):
+    for c in ws[hdr]:
+        c.fill, c.font = head_fill, head_font
+    for r in sorted(team, key=lambda x: x.num):
+        need = []
+        for code in r.flags:
+            if FLAG_DEFS[code][0] == "TEAM":
+                need.append({"REST_ID_MISSING": "National Store Number (Rest ID)",
+                             "STORE_NUMBER_SUSPECT": f"Real National Store Number (now '{r.g('H')}')",
+                             "DUP_ACRONYM": "Which row is right (acronym used twice)",
+                             "BRAND_INVALID": f"Brand ('{r.g('E')}' is not a HubSpot option)"}.get(code, code))
+        ws.append([r.num, r.g("C"), r.g("E"), r.g("I"), r.g("K"), r.g("F"), "; ".join(need), ""])
+        ws.cell(ws.max_row, 8).fill = team_fill
+    ws.append([])
+    ws.append(["Decided automatically (no action needed; tell us if any of these is wrong)"])
+    dec_hdr = ws.max_row
+    decided = [
+        f"Test / strikethrough / internal (PREVIEW, HQ, Berry AI) and empty rows are not imported: {n('TEST_STRIKETHROUGH', 'TEST_INTERNAL', 'EMPTY_ROW')} rows.",
+        f"Rows with the same Berry Acronym are merged (latest Sales Order Date kept, blanks filled from the other row): {n('DUPLICATE_ROW_SKIPPED')} rows dropped.",
+        "All statuses are imported (Active, Churn, Cancelled, Store Transfer...) with their Location Status; TW and Mexico stores too.",
+        "Addresses are imported as is. Missing state is taken from the address, or filled by AI (ZBFM2 NC, ZBCW2 FL); a State column that disagrees with the address loses to the address.",
+        f"Values that do not fit a HubSpot field ('TBD' emails, text in a number/date field, unknown dropdown values) are left empty; clear date typos are fixed (e.g. 2024/1025 -> 2024-10-25): {n('VALUE_INVALID', 'DATE_OUT_OF_RANGE', 'EMAIL_INVALID')} rows with an empty field, {n('VALUE_AUTOFIX')} rows auto-fixed.",
+        "Google Maps links that point to another business are not imported; links with a different ZIP are imported as is.",
+        f"Stores already in HubSpot are updated; when values differ, the sheet wins (e.g. Rest ID '0832' -> '832'): {n('EXISTS_IN_HUBSPOT', 'POSSIBLE_EXISTING')} stores.",
+        f"Two acronyms with the same store number are imported as two Stores, like in BerryBoard: {n('SAME_STORE_NUMBER', 'STORE_TRANSFER_PAIR')} rows.",
+        "Zaxby's corporate stores (Corporation Name and Parent = \"Zaxby's (ZB)\", or 'Zaxbys Company Restaurants'): one Entity + one Company \"Zaxby's (ZB)\".",
+        f"Credit to CTC / 1788 Chicken group ({len(conf_rows)} stores): HubSpot company 'Zaxbys' [22307476763] (domain 1788chicken.com) is renamed to '1788 Chicken', the small '1788 Chicken' [30660696464] is merged into it, stores link to it.",
+        "Companies named after a single LLC become Entities and are merged into their parent group company (list in 'HubSpot Cleanup').",
+        "Companies with no name or a domain as name are renamed to the group name (list in 'HubSpot Cleanup').",
+        "Brand-named companies ('Culvers', 'Zaxbys') are never used as a franchisee's parent; duplicates with the same name are merged (list in 'HubSpot Cleanup').",
+        f"Parent groups not found in HubSpot get a new company named after Parent Company Name (or the entity when empty): {new_groups} new companies.",
+        f"Empty Corporation Name filled from other rows with the same POC email: {n('ENTITY_AUTOFILLED')} rows. Store Name that is only a number is replaced by the city from the store number.",
+        "POC / escalation emails: existing contact linked, otherwise a new contact is created; both linked to the Store and the Company.",
+    ]
+    for d in decided:
+        ws.append(["• " + d])
+    for c in (ws.cell(1, 1), ws.cell(dec_hdr, 1)):
+        c.font = Font(bold=True, size=12)
+    for i, w in enumerate([10, 16, 14, 22, 45, 32, 38, 30], 1):
         ws.column_dimensions[get_column_letter(i)].width = w
-    for row in ws.iter_rows(min_row=4):
+    for row in ws.iter_rows(min_row=hdr, max_row=hdr + len(team)):
         for c in row:
             c.alignment = Alignment(wrap_text=True, vertical="top")
 

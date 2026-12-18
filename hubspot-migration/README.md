@@ -31,7 +31,7 @@ When col G is empty or a placeholder (`Zaxby's (ZB)`), companies are matched per
 1. `fetch_hubspot.py` — read-only snapshot of Stores, Entities, Companies, Contacts (by source email), owner contacts.
 2. `audit.py` — writes the review workbook: `Audit` (flag columns left, original data right), `Parent Company Mapping`,
    `HubSpot Cleanup`, `Flag Summary`. Uploaded as a new Google Sheet for the team.
-3. Team fills `Team Decision`; source fixes go into BerryBoard Config. Re-run 1–2 until BLOCKER = 0.
+3. Team fills the missing values listed in `Team Review` (in BerryBoard Config). Re-run 1–2 until TEAM = 0. Levels: TEAM = needs a value from the team, SKIP = not imported, INFO = handled automatically.
 4. HubSpot cleanup (test records, duplicate companies), make `store_acronym` unique.
 5. Pilot import (~50 rows), review, then full import in batches of 100 (upsert by acronym, idempotent).
 6. Post-import audit in HubSpot: stores without entity/company, entities with >1 company, new duplicate
