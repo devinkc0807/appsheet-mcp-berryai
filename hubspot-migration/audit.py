@@ -1302,23 +1302,39 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
     n = lambda *codes: sum(1 for r in rows if any(c in r.flags for c in codes))
     conf_rows = [r for r in rows if "COMPANY_OVERRIDE" in r.flags]
     new_groups = sum(1 for g, v in group_result.items() if not v[0])
-    ws.append([f"TEAM REVIEW: 2 decisions + {len(team)} stores. Fix values in BerryBoard Config "
+    ws.append([f"TEAM REVIEW: 3 decisions + {len(team)} stores. Fix values in BerryBoard Config "
                "(or write in 'Answer'). Everything else is handled automatically (list at the bottom)."])
     ws.append([])
     ws.append(["A. Decisions for the team", "", "", "", "", "", "Proposal", "Answer"])
     for c in ws[ws.max_row]:
         c.fill, c.font = head_fill, head_font
+    imported = [r for r in rows if r.action != "SKIP"]
+    stc = collections.Counter(r.g("CF") or "no status" for r in imported)
+    rgc = collections.Counter(r.g("B") or "no region" for r in imported)
     for q, prop in [
-        (f"Q1. Credit to CTC / 1788 Chicken group ({len(conf_rows)} stores, entities 1788/1796 Chicken LLC + Credit to CTC * LLC, POCs @1788chicken.com). "
-         "HubSpot company 'Zaxbys' [22307476763] has domain 1788chicken.com and 144 contacts: it is really this group. "
-         "Small company '1788 Chicken' [30660696464] has 2 contacts. Which company do the stores link to, and what is its name?",
-         "Rename 'Zaxbys' [22307476763] to '1788 Chicken', merge [30660696464] into it, link the stores to it"),
-        ("Q2. Which stores are imported? Location Status in the sheet: Active, Churn, Cancelled, Store Transfer, ... and regions USA / TW / Mexico.",
-         "All, with their Location Status"),
+        ("Q1. Which HubSpot company is the parent of the 1788 Chicken stores?\n"
+         f"Facts: {len(conf_rows)} stores in the sheet have the parent \"Credit to CTC\". Their POC emails end in @1788chicken.com.\n"
+         "HubSpot has 2 companies for this group:\n"
+         "- Company A: \"Zaxbys\" [22307476763]. Domain 1788chicken.com. 144 contacts. The name is wrong.\n"
+         "- Company B: \"1788 Chicken\" [30660696464]. No domain. 2 contacts.\n"
+         "Example: store ZBCT18 (Hattiesburg, MS) has the POC louie@1788chicken.com. In HubSpot, this contact is in Company A.\n"
+         "Tell us: (1) Which company do we keep? (2) What is the correct name of this company?",
+         "Keep Company A. Change its name to \"1788 Chicken\". Merge Company B into Company A. Link the stores to Company A."),
+        ("Q2. Do we import stores that are not active?\n"
+         "Stores in the sheet, by Location Status (test rows not counted): "
+         + ", ".join(f"{k} {v}" for k, v in stc.most_common()) + ".\n"
+         "Example: store SPL2 (Little Caesars, Providence, UT) has the status Churn. Do we put it in HubSpot?\n"
+         "Tell us for each status: import, or do not import. (Churn? Store Transfer? Cancelled?)",
+         "Import all stores. Keep the status in the field Location Status. Then you can filter churned stores in HubSpot."),
+        ("Q3. Do we import stores outside the USA?\n"
+         "Stores in the sheet, by region: " + ", ".join(f"{k} {v}" for k, v in rgc.most_common()) + ".\n"
+         "Example: store MD1 (McDonald's Taiwan, 重北一) is in Taiwan. It has the status Churn.\n"
+         "Tell us: import, or do not import.",
+         "Import. Set the field Country to TW or MX."),
     ]:
         ws.append([q, "", "", "", "", "", prop, ""])
         ws.merge_cells(start_row=ws.max_row, start_column=1, end_row=ws.max_row, end_column=6)
-        ws.row_dimensions[ws.max_row].height = 60
+        ws.row_dimensions[ws.max_row].height = 15 * (q.count("\n") + 2)
         for c in ws[ws.max_row]:
             c.alignment = Alignment(wrap_text=True, vertical="top")
         ws.cell(ws.max_row, 8).fill = team_fill
