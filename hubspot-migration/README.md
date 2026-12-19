@@ -34,7 +34,25 @@ When col G is empty or a placeholder (`Zaxby's (ZB)`), companies are matched per
 3. Team fills the missing values listed in `Team Review` (in BerryBoard Config). Re-run 1–2 until TEAM = 0. Levels: TEAM = needs a value from the team, SKIP = not imported, INFO = handled automatically.
 4. HubSpot cleanup (test records, duplicate companies), make `store_acronym` unique.
 5. Pilot import (~50 rows), review, then full import in batches of 100 (upsert by acronym, idempotent).
+   Every import run is logged so any change can be reverted or adjusted (see *Import log* below).
 6. Post-import audit in HubSpot: stores without entity/company, entities with >1 company, new duplicate
    companies, contacts without company, source row count vs HubSpot count.
+
+## Import log (required for every write to HubSpot)
+
+Each run writes `logs/import_<run_id>.jsonl` (one line per HubSpot call) plus a summary CSV, and the logs are kept
+(committed or uploaded to Drive) after the run. A line holds:
+
+- `run_id`, `timestamp`, `source_row`, `berry_acronym`
+- `object` (store / entity / company / contact / association), `record_id`, `action` (create / update / associate / skip / error)
+- `before`: the properties as they were in HubSpot, read right before an update (empty for a create)
+- `after`: the properties sent; for associations, the from/to ids and the association type
+- `result`: HTTP status and error message, if any
+
+Rules:
+- Read `before` first, then write. A failed call is logged, and the run carries on with the next row.
+- `revert.py <log>` undoes a run in reverse order: it archives the records the run created, puts the `before` values
+  back on updated records, and removes the associations the run added. `--dry-run` only lists what it would do.
+- Re-running an import is safe (upsert by acronym), and the new run gets its own log.
 
 Nothing in this folder writes to HubSpot yet.

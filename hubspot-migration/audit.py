@@ -357,7 +357,7 @@ FLAG_DEFS = {
     "DUP_ACRONYM": ("TEAM", "Berry Acronym is on more than one row and the rows could not be merged automatically. Say which row is right."),
     "DUP_BRANCH_ID": ("INFO", "Same BerryBoard Branch ID on another row with a different acronym. Both are imported (one per acronym)."),
     "REST_ID_MISSING": ("TEAM", "National Store Number (= Rest ID, required in HubSpot) is empty, '-' or N/A. Fill it in BerryBoard Config."),
-    "SAME_STORE_NUMBER": ("INFO", "Same Brand + store number as another row. Both are imported, one Store per acronym (same as BerryBoard)."),
+    "SAME_STORE_NUMBER": ("TEAM", "Same Brand + store number as another row (not a Store Transfer pair). Team: two real stores, or a duplicate?"),
     "STORE_TRANSFER_PAIR": ("INFO", "Same Brand + National Store Number as another row; one of them is a Store Transfer. Expected: imported as 2 Store records (one per acronym)."),
     "STORE_NAME_SUSPECT": ("INFO", "Store Name looked wrong (a number or empty); replaced by the city when it could be found, see reason."),
     "STORE_NUMBER_SUSPECT": ("TEAM", "National Store Number has no digits (e.g. a city name). Fill the real store number in BerryBoard Config."),
@@ -365,13 +365,13 @@ FLAG_DEFS = {
     "COUNTRY_INVALID": ("INFO", "Region is empty or unknown; set to US when the address has a US state, else left empty."),
     "STATE_FROM_ADDRESS": ("INFO", "State column is empty; state will be taken from the address."),
     "STATE_NORMALIZED": ("INFO", "State written as a full name; will be converted to the 2-letter code."),
-    "STATE_CONFLICT": ("INFO", "State column and the state in the address disagree: the address state is used."),
+    "STATE_CONFLICT": ("TEAM", "State column and the state in the address disagree. Team: which one is right?"),
     "STATE_MISSING": ("INFO", "US store with no state anywhere: State left empty."),
     "ADDRESS_INCOMPLETE": ("INFO", "Address is missing a ZIP, a state, or looks invalid. Imported as is (team decision)."),
     "ADDRESS_MISSING": ("INFO", "Store Address is empty."),
     "MAPS_LINK_MISSING": ("INFO", "No Google Maps URL (empty or plain text without a link)."),
     "MAPS_LINK_MISMATCH": ("INFO", "Google Maps link and Store Address differ (ZIP / number). Both imported as is; the address is the source."),
-    "MAPS_LINK_OTHER_PLACE": ("INFO", "Google Maps link points to another business: the link is not imported."),
+    "MAPS_LINK_OTHER_PLACE": ("TEAM", "Google Maps link points to another business. Team: fix the link (or confirm it)."),
     "EMAIL_INVALID": ("INFO", "Contact email cell has no valid email (e.g. 'TBD'): no contact created for it."),
     "MULTI_EMAIL": ("INFO", "Several emails in one cell: the first one becomes the contact."),
     "POC_MISSING": ("INFO", "No POC email: no primary contact will be created or linked."),
@@ -394,6 +394,7 @@ FLAG_DEFS = {
     "PARENT_PLACEHOLDER": ("INFO", "Parent Company Name is empty or a placeholder like \"Zaxby's (ZB)\": the real franchisee group is unknown. Matched per entity instead."),
     "COMPANY_AI_MATCH": ("INFO", "No direct match; an AI web lookup found the group's name/domain and it matches an existing HubSpot company. Confirm."),
     "COMPANY_NOT_FOUND": ("INFO", "No existing HubSpot company for the parent group: a new company is created with the Parent Company Name (col G), or the entity name when col G is empty."),
+    "ZAXBYS_CORPORATE": ("TEAM", "Corporation Name 'Zaxbys Company Restaurants' with parent \"Zaxby's (ZB)\". Team: link to Company \"Zaxby's (ZB)\" (proposal) or another company?"),
     "ZAXBYS_PATTERN_BREAK": ("INFO", "Zaxby's row where only one of Corporation Name / Parent Company is \"Zaxby's (ZB)\": handled automatically (see reason)."),
     "COMPANY_LOOSE_MATCH": ("INFO", "Company matched only on a loose name (prefix / 'Group' etc. removed). Confirm."),
     "COMPANY_AMBIGUOUS": ("INFO", "More than one existing HubSpot company fits (duplicates in HubSpot). Pick one; the others should be merged."),
@@ -778,6 +779,12 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             elif new.upper() not in all_acr:
                 r.flag("TRANSFER_TARGET_UNKNOWN", f"'{new}'")
 
+    # same store number only matters when the other row is imported too
+    for r in rows:
+        if "SAME_STORE_NUMBER" in r.flags and not r.excluded:
+            others = [o for o in nsn_rows[(r.g("E"), r.g("H").lstrip("0") or "0")] if o is not r and not o.excluded]
+            if not others:
+                del r.flags["SAME_STORE_NUMBER"]
     # ---------------- HubSpot store match
     used_store_ids = set()
     for r in rows:
@@ -1004,10 +1011,11 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             r.flag("PARENT_PLACEHOLDER", f"Parent Company Name is '{g}'")
         zb = lambda s: norm(s) in ("zaxbys zb",)
         if r.g("E") == "Zaxby's" and zb(r.g("F")) != zb(g) and "ENTITY_AUTOFILLED" not in r.flags:
-            how_zb = ("Zaxby's corporate store: Entity 'Zaxbys Company Restaurants' under Company \"Zaxby's (ZB)\""
-                      if norm(r.g("F")) == "zaxbys restaurants" else
-                      f"Entity '{r.g('F')}' gets its own Company" if r.g("F") else "")
-            r.flag("ZAXBYS_PATTERN_BREAK", f"Corporation Name '{r.g('F')}' / Parent Company Name '{g}' -> {how_zb}")
+            if norm(r.g("F")) == "zaxbys restaurants":
+                r.flag("ZAXBYS_CORPORATE", "proposal: Entity 'Zaxbys Company Restaurants' under Company \"Zaxby's (ZB)\"")
+            else:
+                r.flag("ZAXBYS_PATTERN_BREAK", f"Corporation Name '{r.g('F')}' / Parent Company Name '{g}' -> "
+                       + (f"Entity '{r.g('F')}' gets its own Company" if r.g("F") else ""))
         if re.match(PREFIX, g.lower()) or re.match(r"^[A-Z][a-z]+ [A-Z][a-z]+ Group$", g):
             r.flag("PARENT_LABEL_IS_PERSON", f"'{g}'")
         if gkey(r) in group_franchisor_skipped:
@@ -1294,10 +1302,28 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
     n = lambda *codes: sum(1 for r in rows if any(c in r.flags for c in codes))
     conf_rows = [r for r in rows if "COMPANY_OVERRIDE" in r.flags]
     new_groups = sum(1 for g, v in group_result.items() if not v[0])
-    ws.append([f"TEAM REVIEW: {len(team)} stores need a value only you know. Fill it in BerryBoard Config "
-               "(or in 'Answer' below). Everything else is handled automatically (list at the bottom)."])
+    ws.append([f"TEAM REVIEW: 2 decisions + {len(team)} stores. Fix values in BerryBoard Config "
+               "(or write in 'Answer'). Everything else is handled automatically (list at the bottom)."])
     ws.append([])
-    ws.append(["Sheet Row", "Berry Acronym", "Brand", "Store Name", "Store Address", "Corporation Name", "What we need", "Answer"])
+    ws.append(["A. Decisions for the team", "", "", "", "", "", "Proposal", "Answer"])
+    for c in ws[ws.max_row]:
+        c.fill, c.font = head_fill, head_font
+    for q, prop in [
+        (f"Q1. Credit to CTC / 1788 Chicken group ({len(conf_rows)} stores, entities 1788/1796 Chicken LLC + Credit to CTC * LLC, POCs @1788chicken.com). "
+         "HubSpot company 'Zaxbys' [22307476763] has domain 1788chicken.com and 144 contacts: it is really this group. "
+         "Small company '1788 Chicken' [30660696464] has 2 contacts. Which company do the stores link to, and what is its name?",
+         "Rename 'Zaxbys' [22307476763] to '1788 Chicken', merge [30660696464] into it, link the stores to it"),
+        ("Q2. Which stores are imported? Location Status in the sheet: Active, Churn, Cancelled, Store Transfer, ... and regions USA / TW / Mexico.",
+         "All, with their Location Status"),
+    ]:
+        ws.append([q, "", "", "", "", "", prop, ""])
+        ws.merge_cells(start_row=ws.max_row, start_column=1, end_row=ws.max_row, end_column=6)
+        ws.row_dimensions[ws.max_row].height = 60
+        for c in ws[ws.max_row]:
+            c.alignment = Alignment(wrap_text=True, vertical="top")
+        ws.cell(ws.max_row, 8).fill = team_fill
+    ws.append([])
+    ws.append(["B. Rows: Sheet Row", "Berry Acronym", "Brand", "Store Name", "Store Address", "Corporation Name", "What we need", "Answer"])
     hdr = ws.max_row
     for c in ws[hdr]:
         c.fill, c.font = head_fill, head_font
@@ -1308,6 +1334,10 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
                 need.append({"REST_ID_MISSING": "National Store Number (Rest ID)",
                              "STORE_NUMBER_SUSPECT": f"Real National Store Number (now '{r.g('H')}')",
                              "DUP_ACRONYM": "Which row is right (acronym used twice)",
+                             "SAME_STORE_NUMBER": "Two real stores, or a duplicate? " + "; ".join(r.flags.get("SAME_STORE_NUMBER", [])),
+                             "STATE_CONFLICT": "Which state is right? " + "; ".join(r.flags.get("STATE_CONFLICT", [])),
+                             "MAPS_LINK_OTHER_PLACE": "Correct Google Maps link? " + "; ".join(r.flags.get("MAPS_LINK_OTHER_PLACE", [])),
+                             "ZAXBYS_CORPORATE": "Corporate store: link to Company \"Zaxby's (ZB)\"? (proposal)",
                              "BRAND_INVALID": f"Brand ('{r.g('E')}' is not a HubSpot option)"}.get(code, code))
         ws.append([r.num, r.g("C"), r.g("E"), r.g("I"), r.g("K"), r.g("F"), "; ".join(need), ""])
         ws.cell(ws.max_row, 8).fill = team_fill
@@ -1317,14 +1347,12 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
     decided = [
         f"Test / strikethrough / internal (PREVIEW, HQ, Berry AI) and empty rows are not imported: {n('TEST_STRIKETHROUGH', 'TEST_INTERNAL', 'EMPTY_ROW')} rows.",
         f"Rows with the same Berry Acronym are merged (latest Sales Order Date kept, blanks filled from the other row): {n('DUPLICATE_ROW_SKIPPED')} rows dropped.",
-        "All statuses are imported (Active, Churn, Cancelled, Store Transfer...) with their Location Status; TW and Mexico stores too.",
-        "Addresses are imported as is. Missing state is taken from the address, or filled by AI (ZBFM2 NC, ZBCW2 FL); a State column that disagrees with the address loses to the address.",
+        "Addresses are imported as is. Missing state is taken from the address, or filled by AI (ZBFM2 NC, ZBCW2 FL) (a State column that disagrees with the address is in the table above).",
         f"Values that do not fit a HubSpot field ('TBD' emails, text in a number/date field, unknown dropdown values) are left empty; clear date typos are fixed (e.g. 2024/1025 -> 2024-10-25): {n('VALUE_INVALID', 'DATE_OUT_OF_RANGE', 'EMAIL_INVALID')} rows with an empty field, {n('VALUE_AUTOFIX')} rows auto-fixed.",
-        "Google Maps links that point to another business are not imported; links with a different ZIP are imported as is.",
+        "Google Maps links with a different ZIP than the address are imported as is (links pointing to another business are in the table above).",
         f"Stores already in HubSpot are updated; when values differ, the sheet wins (e.g. Rest ID '0832' -> '832'): {n('EXISTS_IN_HUBSPOT', 'POSSIBLE_EXISTING')} stores.",
-        f"Two acronyms with the same store number are imported as two Stores, like in BerryBoard: {n('SAME_STORE_NUMBER', 'STORE_TRANSFER_PAIR')} rows.",
-        "Zaxby's corporate stores (Corporation Name and Parent = \"Zaxby's (ZB)\", or 'Zaxbys Company Restaurants'): one Entity + one Company \"Zaxby's (ZB)\".",
-        f"Credit to CTC / 1788 Chicken group ({len(conf_rows)} stores): HubSpot company 'Zaxbys' [22307476763] (domain 1788chicken.com) is renamed to '1788 Chicken', the small '1788 Chicken' [30660696464] is merged into it, stores link to it.",
+        f"Store Transfer pairs (old + new acronym, same store number) are imported as two Stores: {n('STORE_TRANSFER_PAIR')} rows.",
+        "Corporation Name and Parent both \"Zaxby's (ZB)\": one Entity + one Company \"Zaxby's (ZB)\" (decided by Devin).",
         "Companies named after a single LLC become Entities and are merged into their parent group company (list in 'HubSpot Cleanup').",
         "Companies with no name or a domain as name are renamed to the group name (list in 'HubSpot Cleanup').",
         "Brand-named companies ('Culvers', 'Zaxbys') are never used as a franchisee's parent; duplicates with the same name are merged (list in 'HubSpot Cleanup').",
@@ -1338,7 +1366,7 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
         c.font = Font(bold=True, size=12)
     for i, w in enumerate([10, 16, 14, 22, 45, 32, 38, 30], 1):
         ws.column_dimensions[get_column_letter(i)].width = w
-    for row in ws.iter_rows(min_row=hdr, max_row=hdr + len(team)):
+    for row in ws.iter_rows(min_row=hdr, max_row=hdr + len(team)):  # rows table
         for c in row:
             c.alignment = Alignment(wrap_text=True, vertical="top")
 
