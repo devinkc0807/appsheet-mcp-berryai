@@ -232,6 +232,20 @@ COMPANY_OVERRIDES = {
                               "Rename it to '1788 Chicken' and merge '1788 Chicken' [30660696464] into it."),
 }
 
+# Tim's review of the HubSpot Cleanup tab (22 Dec): which company each group really belongs to.
+# Value "NEW:<name>" = create a new company (do not use the record the matcher found).
+TIM_GROUP_OVERRIDES = {
+    "zaxbys chris moore": ("30632000875", "Tim: Zelmo Pie (ZBCM entity) belongs to Guernsey Holdings."),
+    "zb ahmed alsheikh": ("NEW:Ahmed Alsheikh Group", "Tim: Ahmed Alsheikh (ZBAL) is not Skye Foods (Michael Richter); own parent company."),
+    "zb dawn sellers": ("57248652061", "Tim: Folkston JRCAMP and Hazelhurst JR Camp go into The JASZ Group Inc."),
+    "zb adam feasel": ("60187695232", "Tim: Adam Feasel's entities belong to zaxbysfl.com, not ZZZ East (a mixed record)."),
+    "zb brad haller": ("57020845180", "Tim: Axiom Hosts, LLC is Brad Haller's company, not Farris & Associates."),
+    "culvers franchising system": ("57247864671", "Tim: not bowebusinessgroup.com. Linked to Culver's corporate (Culver Franchising System LLC)."),
+    "joe mccarty group": ("54967405686", "Tim: 'Culvers' [54967405686] is Steel City Eateries (this group's entity); rename it."),
+    "culvers powell": ("NEW:Culvers Powell", "Tim: culversmarshfield.com is a mixed record; do not use it."),
+    "jim wolfer group": ("NEW:Jim Wolfer Group", "Tim: culversmarshfield.com is a mixed record; do not use it."),
+}
+
 # Store acronym -> (state, why): states filled by AI where the sheet has none.
 # Team answers (Team Review tab, Devin + James, 21 Dec). Re-applied on every run so they are never lost.
 DECISION_ANSWERS = {
@@ -441,6 +455,7 @@ FLAG_DEFS = {
     "CONTACT_OTHER_COMPANY": ("INFO", "Existing contact is linked to a different company than this store's company."),
     "CONTACT_NAME_DIFF": ("INFO", "Existing contact's name in HubSpot differs from the name in the sheet."),
     "CONTACT_NAME_IN_EMAIL_CELL": ("INFO", "Name cell contains an email: the email column is used."),
+    "ENTITY_FROM_PARENT": ("INFO", "Corporation Name was only the brand name; the legal entity is taken from the Parent Company Name column."),
     "ENTITY_AUTOFILLED": ("INFO", "Corporation Name was empty: filled from other rows with the same POC email, or \"Zaxby's (ZB)\" for Zaxby's corporate rows."),
     "COMPANY_FRANCHISOR_SKIPPED": ("INFO", "A brand-named HubSpot company (e.g. 'Culvers') matched: not used, the group gets its own company."),
 }
@@ -901,7 +916,13 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
     # ---------------- company match (per row, then group view)
     all_entities_norm = {norm(x.g("F")) for x in rows if x.g("F")}
     for r in rows:
-        r._entity_companies = set(comp_by_norm.get(norm(r.g("F")), set())) if r.g("F") else set()
+        if r.g("F") and set(norm(r.g("F")).split()) <= BRAND_WORDS and r.g("G") and not is_placeholder_parent(r.g("G")) \
+                and norm(r.g("F")) != norm(r.g("G")) and re.search(LEGAL, r.g("G").lower()):
+            # Corporation Name is only the brand ("Zaxby's") and the legal entity sits in the parent column (ZBGH32)
+            r.flag("ENTITY_FROM_PARENT", f"Corporation Name '{r.g('F')}' is the brand; entity = '{r.g('G')}'")
+            r.v[col_idx("F")] = r.g("G")
+        brand_only = set(norm(r.g("F")).split()) <= BRAND_WORDS
+        r._entity_companies = set(comp_by_norm.get(norm(r.g("F")), set())) if r.g("F") and not brand_only else set()
 
     def company_candidates(r):
         cands = collections.OrderedDict()  # method -> set(ids)
@@ -912,6 +933,8 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                 cands["existing Entity's company"] = ids
         cids = set()
         ent_n = norm(r.g("F"))
+        if set(ent_n.split()) <= BRAND_WORDS:
+            ent_n = ""  # a brand name is not a legal entity: never treat brand-named companies as this entity
         for letter in ("O", "Q"):
             for em in emails_in(r.g(letter)):
                 c = contacts.get(em)
@@ -969,6 +992,7 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             group_rows[gkey(r)].append(r)
 
     group_result = {}
+    forced_new = {}
     group_franchisor_skipped = {}
     for g, grs in group_rows.items():
         votes = collections.Counter()
@@ -1004,6 +1028,15 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         if chosen and is_franchisor(chosen) and not set(norm(group_label[g]).split()) <= BRAND_WORDS:
             group_franchisor_skipped[g] = chosen
             chosen, how = None, ""
+        if g in TIM_GROUP_OVERRIDES:
+            cid, why = TIM_GROUP_OVERRIDES[g]
+            if cid.startswith("NEW:"):
+                forced_new[g] = cid[4:]
+                chosen, how = None, ""
+            else:
+                chosen, how = cid, "override (Tim, cleanup review)"
+                votes[cid] += 1
+                methods[cid].add(how)
         if g in COMPANY_OVERRIDES:
             cid, why = COMPANY_OVERRIDES[g]
             chosen, how = cid, "override (see Team Review)"
@@ -1015,6 +1048,8 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         g = r.g("G")
         if gkey(r) == "Zaxby's (ZB) :: Zaxby's (ZB)":
             return "Zaxby's (ZB)"
+        if gkey(r) in forced_new:
+            return forced_new[gkey(r)]
         if is_placeholder_parent(g):
             return r.g("F") or r.g("C")
         pn = person_from_label(g)
@@ -1031,7 +1066,7 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                     ent_company[norm(r.g("F"))].add(group_result[g][0])
     for g, grs in group_rows.items():
         chosen, how, votes, methods = group_result[g]
-        if chosen:
+        if chosen or g in forced_new:
             continue
         found = set()
         for r in grs:
@@ -1088,7 +1123,7 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             r.flag("COMPANY_CONFLICT", "other candidates: " + "; ".join(
                 f"{cname(i)} [{i}] via {', '.join(sorted(methods[i]))}" for i in conflict[:4]))
         if how.startswith("override"):
-            r.flag("COMPANY_OVERRIDE", COMPANY_OVERRIDES[gkey(r)][1])
+            r.flag("COMPANY_OVERRIDE", (TIM_GROUP_OVERRIDES.get(gkey(r)) or COMPANY_OVERRIDES[gkey(r)])[1])
         conf = CONFIRM_COMPANIES.get(norm(cname(chosen)))
         if conf:
             r.flag("COMPANY_CONFIRM", f"'{cname(chosen)}': {conf}")
