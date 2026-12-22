@@ -233,6 +233,31 @@ COMPANY_OVERRIDES = {
 }
 
 # Store acronym -> (state, why): states filled by AI where the sheet has none.
+# Team answers (Team Review tab, Devin + James, 21 Dec). Re-applied on every run so they are never lost.
+DECISION_ANSWERS = {
+    "Q1": "Agree with proposal",
+    "Q2": "Import all the stores. But please provide the list for all the non-active stores, Tim will update the licence status after import.",
+    "Q3": "Import all but exclude the TW stores. There shoud not have the store without region info (TIm already filled in).",
+}
+EXCLUDE_REGIONS = {"TW"}  # Q3
+# acronym -> (answer as written by the team, {column letter: new value})
+ROW_ANSWERS = {
+    **{a: (a, {"H": a}) for a in ("SPD1", "RFB1", "WKW1", "WKP1", "WS3", "WS4", "WS5", "WS6", "WS7", "WS8", "WS9",
+                                  "DCJ1", "SPL3", "SD1", "LC1", "SPL62", "FGHP1", "FGHP2")},
+    "ZB97": ("ZB97 should be Athens_001055", {"H": "Athens_001055"}),
+    "ZB151": ("ZB97 should be Athens_001055", {}),
+    "ZBME5": ("ZBME5 was transferred to ZBSJ14, Berryboard Config not updated yet", {"CF": "Store Transfer", "DB": "ZBSJ14"}),
+    "ZBSJ14": ("ZBME5 was transferred to ZBSJ14, Berryboard Config not updated yet", {}),
+    "PO11": ("Use address TX", {"S": "TX"}),
+    **{a: ("yes", {}) for a in ("ZB147", "ZB148", "ZB149", "ZB150")},
+    "ZBMR7": ("updated. https://maps.app.goo.gl/TcKSTG4VfLrEzk97A", {}),
+    "CVCB7": ("updated. https://maps.app.goo.gl/etEm1Tm8d5yuUMW56", {}),
+    "CVUI2": ("updated. https://maps.app.goo.gl/VsEZbFLkb1yRtVdh8", {}),
+    "ZBJJ2": ("updated. https://maps.app.goo.gl/d1WUPuB65eCuFr1X9", {}),
+    "ZBCT101": ("Address is correct. But I don't know why it refer to Chipotle. -> Slack: import the link as is.", {}),
+    "ZBOL14": ("I think it should be a new store. -> Slack: create a new store; link imported as is.", {}),
+}
+
 AI_STATE = {
     "ZBFM2": ("NC", "address says 'SPRING LAKE, NC' (ZIP '2839' is cut off)"),
     "ZBCW2": ("FL", "address cell holds only the brand name; Jax Zax LLC is registered at 13972 Beach Blvd, "
@@ -353,6 +378,8 @@ FLAG_DEFS = {
     "TEST_STRIKETHROUGH": ("SKIP", "Row is struck through in the source sheet: test / removed store. Do not import."),
     "STRUCK_VALUE": ("INFO", "One cell is struck through: that value is not imported (left empty)."),
     "TEST_INTERNAL": ("SKIP", "Internal / demo row (PREVIEW*, HQ*, Berry Preview brand or Berry AI entity). Do not import as a customer store."),
+    "REGION_EXCLUDED": ("SKIP", "Store in a region the team decided not to import (Q3: TW)."),
+    "TEAM_ANSWERED": ("INFO", "The team answered this row in Team Review; the answer is applied (see reason)."),
     "EMPTY_ROW": ("SKIP", "No Berry Acronym (the unique key). Cannot import."),
     "DUP_ACRONYM": ("TEAM", "Berry Acronym is on more than one row and the rows could not be merged automatically. Say which row is right."),
     "DUP_BRANCH_ID": ("INFO", "Same BerryBoard Branch ID on another row with a different acronym. Both are imported (one per acronym)."),
@@ -451,7 +478,7 @@ class Row:
 
     @property
     def excluded(self):
-        return any(c in self.flags for c in ("TEST_STRIKETHROUGH", "TEST_INTERNAL", "EMPTY_ROW", "DUPLICATE_ROW_SKIPPED"))
+        return any(c in self.flags for c in ("TEST_STRIKETHROUGH", "TEST_INTERNAL", "EMPTY_ROW", "DUPLICATE_ROW_SKIPPED", "REGION_EXCLUDED"))
 
 
 def cell_link(fmt_cell, text):
@@ -478,7 +505,9 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         v = [str(x) for x in v] + [""] * (ncols - len(v))
         f = (fmt_rows[i].get("values") if i < len(fmt_rows) else None) or []
         rows.append(Row(FIRST_ROW + i, v[:ncols], f))
-    rows = [r for r in rows if any(x.strip() for x in r.v)]
+    # ignore empty rows and formula leftovers below the data (no acronym, only e.g. '#N/A' / Branch ID / 'Pending')
+    rows = [r for r in rows if any(x.strip() for x in r.v)
+            and (r.g("C") or sum(1 for x in r.v if x.strip() and x.strip() != "#N/A") > 3)]
 
     # De-duplicate rows with the same acronym AND branch ID: keep the row with the latest Sales Order Date
     # (later in the sheet on a tie), fill its blank cells from the dropped row(s).
@@ -503,6 +532,18 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             other.flag("DUPLICATE_ROW_SKIPPED", f"same acronym as row {keep.num}, which is kept (latest sales order)")
             keep.flag("DUPLICATE_ROW_KEPT", f"row {other.num} dropped; filled from it: {', '.join(filled) or 'nothing'}"
                       + (f"; it had different values: {'; '.join(diffs[:8])}" if diffs else ""))
+
+    # Team answers: change source values before the checks run
+    for r in rows:
+        ans = ROW_ANSWERS.get(r.g("C").upper())
+        if ans and not getattr(r, "dropped", False):
+            for letter, val in ans[1].items():
+                old = r.g(letter)
+                r.v[col_idx(letter)] = val
+                r.flag("TEAM_ANSWERED", f"{letter} '{old}' -> '{val}'")
+            r.team_answer = ans[0]
+        if r.g("B") in EXCLUDE_REGIONS:
+            r.flag("REGION_EXCLUDED", f"Region {r.g('B')} (team decision Q3)")
 
     # Empty Corporation Name: Zaxby's corporate rows -> "Zaxby's (ZB)"; else the one entity used by other rows
     # with the same POC email.
@@ -1093,6 +1134,14 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             if sheet_name and hs_name and difflib.SequenceMatcher(None, sheet_name, hs_name).ratio() < 0.6:
                 r.flag("CONTACT_NAME_DIFF", f"{em[0]}: sheet '{r.g(name_letter)}' vs HubSpot '{p.get('firstname')} {p.get('lastname')}'")
 
+    # rows the team answered: their open questions are closed
+    for r in rows:
+        if getattr(r, "team_answer", None):
+            closed = [c for c in r.flags if FLAG_DEFS[c][0] == "TEAM"]
+            for c in closed:
+                del r.flags[c]
+            r.flag("TEAM_ANSWERED", f"answer: {r.team_answer}" + (f" (closes {', '.join(closed)})" if closed else ""))
+
     global group_label_g
     group_label_g = group_label
     write_xlsx(rows, out_path, group_rows, group_result, cname, companies, stores, used_store_ids, entities, ai)
@@ -1292,18 +1341,34 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
         if "ENTITY_FUZZY" in r.flags:
             ws.append(["Entity", "", r.g("F"), f"Row {r.g('C')}: " + "; ".join(r.flags["ENTITY_FUZZY"]),
                        "Check: same entity? (import creates a new one)", "", ""])
-    for i, w in enumerate([10, 30, 40, 80, 20, 20, 30], 1):
+    orange = PatternFill("solid", fgColor="FCE5CD")
+    ws.cell(1, 8, "Related bullet in Team Review").fill, ws.cell(1, 8).font = head_fill, head_font
+    for row in range(2, ws.max_row + 1):
+        act, obj = ws.cell(row, 5).value, ws.cell(row, 1).value
+        b = {"Merge into the parent group company": "1. LLC-named company -> becomes an Entity, merged into the group company",
+             "Rename to the real group name": "2. Company with no name / domain as name -> renamed to the group name",
+             "Merge before import": "3. Companies with the same name -> merged",
+             "Rename + merge before import": "Q1 (1788 Chicken)"}.get(act)
+        if act == "Check" and obj == "Company":
+            b = "3. Brand-named company (Culvers / Zaxbys) -> not used as a franchisee parent"
+        ws.cell(row, 8, b or "Other (test records, stores to check)")
+        if b and b[0] in "123":
+            for col in range(1, 9):
+                ws.cell(row, col).fill = orange
+    ws.auto_filter.ref = f"A1:H{ws.max_row}"
+    for i, w in enumerate([10, 30, 40, 80, 20, 20, 30, 60], 1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
     # Team Review: only what we cannot decide ourselves
     ws = wb.create_sheet("Team Review", 1)
-    team = [r for r in rows if r.level == "TEAM"]
+    team = [r for r in rows if r.level == "TEAM" or (getattr(r, "team_answer", None) and r.action != "SKIP")]
     fc = collections.Counter(c for r in rows for c in r.flags)
     n = lambda *codes: sum(1 for r in rows if any(c in r.flags for c in codes))
     conf_rows = [r for r in rows if "COMPANY_OVERRIDE" in r.flags]
     new_groups = sum(1 for g, v in group_result.items() if not v[0])
-    ws.append([f"TEAM REVIEW: 3 decisions + {len(team)} stores. Fix values in BerryBoard Config "
-               "(or write in 'Answer'). Everything else is handled automatically (list at the bottom)."])
+    n_open = sum(1 for r in team if r.level == "TEAM")
+    ws.append([f"TEAM REVIEW: 3 decisions (answered) + {len(team)} stores: {len(team) - n_open} answered, {n_open} still open. "
+               "Fix values in BerryBoard Config (or write in 'Answer'). Everything else is handled automatically (list at the bottom)."])
     ws.append([])
     ws.append(["A. Decisions for the team", "", "", "", "", "", "Proposal", "Answer"])
     for c in ws[ws.max_row]:
@@ -1332,7 +1397,7 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
          "Tell us: import, or do not import.",
          "Import. Set the field Country to TW or MX."),
     ]:
-        ws.append([q, "", "", "", "", "", prop, ""])
+        ws.append([q, "", "", "", "", "", prop, DECISION_ANSWERS.get(q[:2], "")])
         ws.merge_cells(start_row=ws.max_row, start_column=1, end_row=ws.max_row, end_column=6)
         ws.row_dimensions[ws.max_row].height = 15 * (q.count("\n") + 2)
         for c in ws[ws.max_row]:
@@ -1355,7 +1420,9 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
                              "MAPS_LINK_OTHER_PLACE": "Correct Google Maps link? " + "; ".join(r.flags.get("MAPS_LINK_OTHER_PLACE", [])),
                              "ZAXBYS_CORPORATE": "Corporate store: link to Company \"Zaxby's (ZB)\"? (proposal)",
                              "BRAND_INVALID": f"Brand ('{r.g('E')}' is not a HubSpot option)"}.get(code, code))
-        ws.append([r.num, r.g("C"), r.g("E"), r.g("I"), r.g("K"), r.g("F"), "; ".join(need), ""])
+        if not need and getattr(r, "team_answer", None):
+            need = ["(answered) " + "; ".join(x for x in r.flags.get("TEAM_ANSWERED", []) if not x.startswith("answer:"))]
+        ws.append([r.num, r.g("C"), r.g("E"), r.g("I"), r.g("K"), r.g("F"), "; ".join(need), getattr(r, "team_answer", "") or ""])
         ws.cell(ws.max_row, 8).fill = team_fill
     ws.append([])
     ws.append(["Decided automatically (no action needed; tell us if any of these is wrong)"])
