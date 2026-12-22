@@ -1269,12 +1269,14 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
 
     # Parent Company Mapping
     ws = wb.create_sheet("Parent Company Mapping")
-    ws.append(["Parent Company Name (col G)", "Brand(s)", "# Stores", "Entities (col F)", "Proposed HubSpot Company",
+    ws.append(["Review? (team)", "Parent Company Name (col G)", "Brand(s)", "# Stores", "Entities (col F)", "Proposed HubSpot Company",
                "Company ID", "Matched via", "Other candidates", "AI suggestion (not verified)", "AI domain / confidence / source",
                "Flag", "Team Decision", "Correct Company (if different)", "Team Notes"])
     for c in ws[1]:
         c.fill, c.font = head_fill, head_font
-    for g, grs in sorted(group_rows.items(), key=lambda x: -len(x[1])):
+    _weak = lambda g: group_result[g][1] in ("owner contact (name in parent label)", "POC/escalation contact's company",
+                                             "email domain") or group_result[g][1].startswith("override (Tim")
+    for g, grs in sorted(group_rows.items(), key=lambda x: (not _weak(x[0]), -len(x[1]))):
         chosen, how, votes, methods = group_result[g]
         others = [i for i in votes if i != chosen]
         sug = ai.get(group_label[g]) or {}
@@ -1292,23 +1294,28 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
             flag = "DUPLICATE IN HUBSPOT"
         else:
             flag = "OK"
-        ws.append([group_label[g] or "(empty)", ", ".join(sorted({r.g("E") for r in grs})), len(grs),
+        weak = how in ("owner contact (name in parent label)", "POC/escalation contact's company", "email domain")
+        review = ("YES: matched via a contact / domain (check)" if weak else
+                  "YES: changed by Tim (confirm)" if how.startswith("override (Tim") else "")
+        ws.append([review, group_label[g] or "(empty)", ", ".join(sorted({r.g("E") for r in grs})), len(grs),
                    "; ".join(sorted({r.g("F") for r in grs}))[:500],
                    cname(chosen) if chosen else "— create new —", chosen or "", how,
                    "; ".join(f"{cname(i)} [{i}] ({', '.join(sorted(methods[i]))})" for i in others[:5]),
                    (sug.get("suggestion", "") + (f" — {sug['note']}" if sug.get("note") else "")) if sug else "",
                    " | ".join(x for x in (sug.get("domain"), sug.get("confidence"), sug.get("source")) if x) if sug else "",
                    flag, "", "", ""])
-        ws.cell(ws.max_row, 11).fill = fills["OK"] if flag == "OK" else fills["INFO"]
-        for col in (12, 13, 14):
+        ws.cell(ws.max_row, 12).fill = fills["OK"] if flag == "OK" else fills["INFO"]
+        if review:
+            ws.cell(ws.max_row, 1).fill = PatternFill("solid", fgColor="FCE5CD")
+        for col in (13, 14, 15):
             ws.cell(ws.max_row, col).fill = team_fill
-    for i, w in enumerate([34, 16, 9, 50, 34, 14, 30, 50, 40, 40, 20, 22, 30, 30], 1):
+    for i, w in enumerate([30, 34, 16, 9, 50, 34, 14, 30, 50, 40, 40, 20, 22, 30, 30], 1):
         ws.column_dimensions[get_column_letter(i)].width = w
-    ws.freeze_panes = "B2"
-    ws.auto_filter.ref = f"A1:N{ws.max_row}"
+    ws.freeze_panes = "C2"
+    ws.auto_filter.ref = f"A1:O{ws.max_row}"
     dv2 = DataValidation(type="list", formula1='"Approve,Use other company,Create new company,Discuss"', allow_blank=True)
     ws.add_data_validation(dv2)
-    dv2.add(f"L2:L{ws.max_row}")
+    dv2.add(f"M2:M{ws.max_row}")
 
     # HubSpot cleanup
     ws = wb.create_sheet("HubSpot Cleanup")
