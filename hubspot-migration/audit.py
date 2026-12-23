@@ -244,6 +244,28 @@ TIM_GROUP_OVERRIDES = {
     "joe mccarty group": ("54967405686", "Tim: 'Culvers' [54967405686] is Steel City Eateries (this group's entity); rename it."),
     "culvers powell": ("NEW:Culvers Powell", "Tim: culversmarshfield.com is a mixed record; do not use it."),
     "jim wolfer group": ("NEW:Jim Wolfer Group", "Tim: culversmarshfield.com is a mixed record; do not use it."),
+    # Team review of Parent Company Mapping (23 Dec)
+    "zb sam mahalingam": ("36570325647", "Team: NC Chicks III merges into NC Chicks V; link to the surviving record."),
+    "code five enterprises": ("30632000875", "Team: POC is Chris Moore, same as ZBCM -> Guernsey Holdings."),
+    "1zaxaz": ("NEW:1ZAXAZ LLC", "Team: POC @zaxbysaz.com (AZ), not ZZZ East."),
+    "david thomas group": ("NEW:David Thomas Group", "Team: Champlain Farms is an unrelated owner-name match."),
+    "zb adam faust": ("NEW:Adam Faust Group", "Team: GCT is an unrelated real estate firm (owner-name match)."),
+}
+
+# Planned cleanup merges (HubSpot Cleanup tab, col J): merged company id -> company that remains. See cleanup_plan.py.
+_mm = __import__("os").path.join(__import__("os").path.dirname(__file__), "merge_map.json")
+MERGE_SURVIVOR = json.load(open(_mm)) if __import__("os").path.exists(_mm) else {}
+
+# Team (23 Dec): the 19 "Culver's Franchising System" stores are split per store. Only 4 are corporate.
+ROW_GROUP_SPLIT = {
+    **{a: ("57247864671", "Team: corporate store -> Culver Franchising System LLC.") for a in ("CV1", "CV10", "CV14", "CV18")},
+    **{a: ("36250514749", "Team: POC @bowebusinessgroup.com -> Bowe Business Group.") for a in ("CV2", "CV4", "CV17")},
+    "CV19": ("39119680588", "Team: POC @unionpacificholdings.com -> Union Pacific Holdings."),
+    "CV6": ("36257588998", "Team: POC @meyerfoodsmc.com -> Meyer Foods Group."),
+    "CV5": ("36253845417", "Team: POC @mphdining.com -> MPH Group (KCMO3)."),
+    "CV9": ("36258456403", "Team: POC @teamculvers.com."),
+    **{a: ("NEW:", "Team: franchisee with no group in HubSpot -> new company named after its entity.")
+       for a in ("CV3", "CV7", "CV8", "CV11", "CV12", "CV13", "CV15", "CV16")},
 }
 
 # Store acronym -> (state, why): states filled by AI where the sheet has none.
@@ -455,6 +477,7 @@ FLAG_DEFS = {
     "CONTACT_OTHER_COMPANY": ("INFO", "Existing contact is linked to a different company than this store's company."),
     "CONTACT_NAME_DIFF": ("INFO", "Existing contact's name in HubSpot differs from the name in the sheet."),
     "CONTACT_NAME_IN_EMAIL_CELL": ("INFO", "Name cell contains an email: the email column is used."),
+    "COMPANY_MERGE_SURVIVOR": ("INFO", "The matched company is merged into another company during the cleanup: the store links to the company that remains."),
     "ENTITY_FROM_PARENT": ("INFO", "Corporation Name was only the brand name; the legal entity is taken from the Parent Company Name column."),
     "ENTITY_AUTOFILLED": ("INFO", "Corporation Name was empty: filled from other rows with the same POC email, or \"Zaxby's (ZB)\" for Zaxby's corporate rows."),
     "COMPANY_FRANCHISOR_SKIPPED": ("INFO", "A brand-named HubSpot company (e.g. 'Culvers') matched: not used, the group gets its own company."),
@@ -975,6 +998,8 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         return cands
 
     def gkey(r):
+        if r.g("C") in ROW_GROUP_SPLIT:
+            return "split :: " + r.g("C")
         if r.g("E") == "Zaxby's" and is_placeholder_parent(r.g("G")) and norm(r.g("F")) in ("zaxbys zb", "zaxbys restaurants"):
             return "Zaxby's (ZB) :: Zaxby's (ZB)"
         if is_placeholder_parent(r.g("G")):
@@ -992,6 +1017,7 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             group_rows[gkey(r)].append(r)
 
     group_result = {}
+    merged_from = {}
     forced_new = {}
     group_franchisor_skipped = {}
     for g, grs in group_rows.items():
@@ -1028,8 +1054,13 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
         if chosen and is_franchisor(chosen) and not set(norm(group_label[g]).split()) <= BRAND_WORDS:
             group_franchisor_skipped[g] = chosen
             chosen, how = None, ""
-        if g in TIM_GROUP_OVERRIDES:
-            cid, why = TIM_GROUP_OVERRIDES[g]
+        ov = TIM_GROUP_OVERRIDES.get(g)
+        if g.startswith("split :: "):
+            cid, why = ROW_GROUP_SPLIT[g[9:]]
+            ov = (cid + (grs[0].g("F") if cid == "NEW:" else ""), why)
+            TIM_GROUP_OVERRIDES[g] = ov
+        if ov:
+            cid, why = ov
             if cid.startswith("NEW:"):
                 forced_new[g] = cid[4:]
                 chosen, how = None, ""
@@ -1042,6 +1073,11 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             chosen, how = cid, "override (see Team Review)"
             votes[cid] += 1
             methods[cid].add(how)
+        if chosen in MERGE_SURVIVOR:
+            merged_from[g] = chosen
+            chosen = MERGE_SURVIVOR[chosen]
+            votes[chosen] += 1
+            methods[chosen].add(how)
         group_result[g] = (chosen, how, votes, methods)
 
     def new_company_name(r):
@@ -1106,6 +1142,9 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
             continue
         r.company_id = chosen
         r.company_match = f"{cname(chosen)} [{chosen}] via {how}"
+        if gkey(r) in merged_from:
+            m = merged_from[gkey(r)]
+            r.flag("COMPANY_MERGE_SURVIVOR", f"'{cname(m)}' [{m}] is merged into '{cname(chosen)}' [{chosen}] in the cleanup")
         others = [i for i in votes if i != chosen]
         if how == "name (loose)":
             r.flag("COMPANY_LOOSE_MATCH", f"'{g}' ~ '{cname(chosen)}'")

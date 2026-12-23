@@ -3,7 +3,7 @@
 Usage: python3 cleanup_plan.py <cleanup tab values.json> <out.json>
 Writes {"column_J": [[text], ...], "extra_rows": [[...], ...], "plan": [...]} . No HubSpot writes.
 """
-import json, sys
+import json, re, sys
 
 REASSOC = "Do not merge. Move each contact / deal to the right company (tab 'Contact Re-association'), then archive this empty record."
 BY_ID = {
@@ -80,3 +80,27 @@ def main(src, out):
 
 if __name__ == "__main__":
     main(*sys.argv[1:3])
+
+
+def merge_map(values):
+    """{merged company id: company id that remains} from the reviewed Cleanup tab (col J = final action)."""
+    out = {}
+    for r in values[1:]:
+        r = r + [""] * 12
+        obj, rid, why, final = r[0], r[1].strip(), r[3], r[9]
+        if obj != "Company" or not rid.isdigit():
+            continue
+        if final.startswith("Merge into the parent group company"):
+            ids = re.findall(r"\[(\d+)\]", why.split("parent group company:")[-1])
+            if len(set(ids)) == 1:
+                out[rid] = ids[0]
+            continue
+        m = re.search(r"[Mm]erge into (?!the new company)[^\[]*\[(\d+)\]", final)
+        if m and m.group(1) != rid:
+            out[rid] = m.group(1)
+    for k in list(out):  # follow chains A -> B -> C
+        seen = {k}
+        while out[k] in out and out[k] not in seen:
+            seen.add(out[k])
+            out[k] = out[out[k]]
+    return out
