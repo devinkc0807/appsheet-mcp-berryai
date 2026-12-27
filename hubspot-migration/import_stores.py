@@ -54,9 +54,11 @@ def created_in_logs(out_dir):
     m = {}
     for f in sorted(os.listdir(out_dir)):
         if f.startswith("import-") and f.endswith(".jsonl") and ".revert" not in f:
+            rv = os.path.join(out_dir, f[:-6] + ".revert.jsonl")
+            undone = {json.loads(l)["seq"] for l in open(rv) if json.loads(l)["result"] == "ok"} if os.path.exists(rv) else set()
             for line in open(os.path.join(out_dir, f)):
                 e = json.loads(line)
-                if e["action"] == "create" and e["result"] == "ok":
+                if e["action"] == "create" and e["result"] == "ok" and e["seq"] not in undone:
                     m[(e["object"], e["after"]["key"])] = e["record_id"]
     return m
 
