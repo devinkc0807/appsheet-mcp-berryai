@@ -1,3 +1,12 @@
 .appsheet-mcp.json
 *.local.json
 .env
+__pycache__/
+# HubSpot migration: customer data stays in the company Drive folder "HubSpot Migration Logs"
+migration_config*.json
+merge_map.json
+hubspot-migration/*.json
+hubspot-migration/*.jsonl
+hubspot-migration/*.xlsx
+hubspot-migration/*.csv
+hubspot-migration/logs/
