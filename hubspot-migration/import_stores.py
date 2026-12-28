@@ -133,6 +133,16 @@ def plan(import_path, out_dir, only=None):
         p["contacts"] = r["contacts"]
         p["flags"] = r["flags"]
         ops.append(p)
+    # an entity planned as new whose name (normalized) another store already maps to an existing entity:
+    # use that entity, so the import never creates a second one with the same name
+    known = {}
+    for o in ops:
+        if o["entity"]["mode"].startswith("existing"):
+            known.setdefault(norm(o["entity"]["name"]), o["entity"]["id"])
+    for o in ops:
+        if o["entity"]["mode"] == "create" and norm(o["entity"]["name"]) in known:
+            o["entity"] = {"mode": "existing (same name as another store's entity)", "id": known[norm(o["entity"]["name"])], "name": o["entity"]["name"]}
+            o["notes"].append("entity: same name as an existing entity used by another store")
     json.dump({"source": import_path, "stores": ops}, open(f"{out_dir}/import_plan.json", "w"), indent=1, ensure_ascii=False)
     write_xlsx(ops, f"{out_dir}/import_dry_run.xlsx")
     cnt = lambda key: collections.Counter(o[key]["mode"].split(" (")[0] for o in ops)
