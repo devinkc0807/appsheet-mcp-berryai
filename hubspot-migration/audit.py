@@ -401,7 +401,7 @@ FLAG_DEFS = {
     "COMPANY_NAME_BAD": ("INFO", "Matched HubSpot company has no name or is named like a domain (e.g. 'zaxmail.com')."),
     "COMPANY_OVERRIDE": ("INFO", "Parent company set by an explicit rule (see Team Review / reason)."),
     "DUPLICATE_ROW_SKIPPED": ("SKIP", "Duplicate of another row (same acronym + branch ID); this row is not imported."),
-    "DUPLICATE_ROW_KEPT": ("INFO", "Duplicate rows merged into this one: kept the latest row, blanks filled from the dropped row; Sales Order Date = the initial (earliest) one."),
+    "DUPLICATE_ROW_KEPT": ("INFO", "Duplicate rows merged into this one: kept the latest row as is; only Sales Order Date = the initial (earliest) one."),
     "STATE_AI_FILLED": ("INFO", "State was missing; filled by AI from the address / public records (see reason)."),
     "COMPANY_CONFIRM": ("INFO", "Matched company is on the team's to-confirm list (see reason)."),
     "PARENT_IS_ENTITY_COMPANY": ("INFO", "The company proposed as parent group is actually one of the legal entities (an LLC that is also a store's Corporation Name)."),
@@ -503,13 +503,12 @@ def main(values_path, fmt_path, snap_path, ai_path, out_path):
                 continue
             diffs = [f"{col_letter(j)} '{other.v[j][:25]}' vs '{keep.v[j][:25]}'" for j in range(ncols)
                      if j > 0 and other.v[j].strip() and keep.v[j].strip() and other.v[j].strip() != keep.v[j].strip()]
-            filled = [col_letter(j) for j in range(ncols) if other.v[j].strip() and not keep.v[j].strip()]
-            for j in range(ncols):
-                if other.v[j].strip() and not keep.v[j].strip():
-                    keep.v[j] = other.v[j]
+            # Team decision (pilot check): only the Sales Order Date comes from the older row; every other
+            # field comes from the latest row as is (blanks stay blank).
+            filled = []
             other.dropped = True
             other.flag("DUPLICATE_ROW_SKIPPED", f"same acronym as row {keep.num}, which is kept (latest sales order)")
-            keep.flag("DUPLICATE_ROW_KEPT", f"row {other.num} dropped; filled from it: {', '.join(filled) or 'nothing'}"
+            keep.flag("DUPLICATE_ROW_KEPT", f"row {other.num} dropped (its values not used)"
                       + (f"; it had different values: {'; '.join(diffs[:8])}" if diffs else ""))
         if initial_date:
             keep.flag("DUPLICATE_ROW_KEPT", f"Sales Order Date set to the initial one: '{initial_date[0]}' (row {initial_date[1]}), was '{keep.g('T')}'")
@@ -1529,7 +1528,7 @@ def write_xlsx(rows, out_path, group_rows, group_result, cname, companies, store
     dec_hdr = ws.max_row
     decided = [
         f"Test / strikethrough / internal (PREVIEW, HQ, Berry AI) and empty rows are not imported: {n('TEST_STRIKETHROUGH', 'TEST_INTERNAL', 'EMPTY_ROW')} rows.",
-        f"Rows with the same Berry Acronym are merged (latest row kept, blanks filled from the other row, Sales Order Date = the initial one): {n('DUPLICATE_ROW_SKIPPED')} rows dropped.",
+        f"Rows with the same Berry Acronym are merged (latest row kept as is, only Sales Order Date = the initial one): {n('DUPLICATE_ROW_SKIPPED')} rows dropped.",
         "Addresses are imported as is. Missing state is taken from the address, or filled by AI (" + TXT["ai_state_examples"] + ") (a State column that disagrees with the address is in the table above).",
         f"Values that do not fit a HubSpot field ('TBD' emails, text in a number/date field, unknown dropdown values) are left empty; clear date typos are fixed (e.g. 2024/1025 -> 2024-10-25): {n('VALUE_INVALID', 'DATE_OUT_OF_RANGE', 'EMAIL_INVALID')} rows with an empty field, {n('VALUE_AUTOFIX')} rows auto-fixed.",
         "Google Maps links with a different ZIP than the address are imported as is (links pointing to another business are in the table above).",
