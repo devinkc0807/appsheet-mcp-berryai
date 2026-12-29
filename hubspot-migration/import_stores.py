@@ -24,7 +24,10 @@ from audit import norm
 
 ENT = CFG["hubspot"]["entity_object"]
 OBJ_OF = {"Company": "companies", "Entity": ENT, "Store": STORE, "Contact": "contacts"}
-NEVER = {"parent_company_name"}
+# HubSpot-only Store properties: kept in HubSpot as a record, never imported from or synced back to BBC
+# (team decision, 29 Dec 2026; see README).
+HUBSPOT_ONLY = {"drive_thru_order_lane_type", "drive_thru_queue_lane_type", "drive_thru_production_lane_type"}
+NEVER = {"parent_company_name"} | HUBSPOT_ONLY
 
 
 # ------------------------------------------------------------------ HubSpot helpers
@@ -265,6 +268,7 @@ def run(plan_path, run_id, out_dir, max_errors=5):
                 link("Entity", eid, "Company", cid, acr)
             # store
             props = o["props"]
+            assert not NEVER & set(props), f"{acr}: plan writes a protected property {NEVER & set(props)}"
             sm = o["store"]
             if sm["mode"] == "create" and ("Store", acr.upper()) not in prev:
                 r = call("POST", f"/crm/v3/objects/{STORE}", {"properties": props})

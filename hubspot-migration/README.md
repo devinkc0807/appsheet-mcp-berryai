@@ -14,6 +14,19 @@ Company (franchisee group, col G)  ──<  Entity (legal entity, col F)  ──
 - Store key: **Berry Acronym** (col C). `rest_id` = National Store Number (col H) without leading zeros when numeric (`0568` → `568`); `national_store_number` keeps the original.
 - A Store Transfer is two rows with two acronyms → two Store records (old one has status Store Transfer).
 
+## HubSpot-only Store properties (never synced with BBC)
+
+These are kept in HubSpot only, as a record. Nothing here imports them from BBC, and no sync may write them back to
+BBC (team decision, 29 Dec 2026):
+
+| Property | Internal name |
+|---|---|
+| Drive-Thru Order Lane Type | `drive_thru_order_lane_type` |
+| Drive-Thru Queue Lane Type | `drive_thru_queue_lane_type` |
+| Drive-Thru Production Lane Type | `drive_thru_production_lane_type` |
+
+`HUBSPOT_ONLY` in `import_stores.py` lists them; the importer refuses to write them.
+
 ## Matching (stop at first hit)
 
 | Object | Order |
